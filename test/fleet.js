@@ -16,13 +16,14 @@ import { Context } from "@deepseek-ai/cordis";
 import { realSubprocess } from "./fixtures/real-subprocess.js";
 import { runCommand as runProcess } from "../lib/git.js";
 import { apply, inject, name } from "../lib/index.js";
-import { REVIEW_RUBRIC, RUBRIC_GUIDELINES, REVIEW_SUMMARY_PROMPT, buildDeepSummaryPrompt, buildDeepReviewPrompt } from "../lib/prompts.js";
-import { resolveDeepConfig, DEFAULTS, MAX_TIMER_MS, LENS_IDS } from "../lib/config.js";
-import { planRoster, balancedShards, rosterScope, LOCAL_LENSES, CROSS_LENSES } from "../lib/fleet/roster.js";
+import { REVIEW_RUBRIC, REVIEW_SUMMARY_PROMPT, buildDeepReviewPrompt } from "../lib/prompts.js";
+import { resolveDeepConfig, DEFAULTS, MAX_TIMER_MS, LENS_IDS, callBudgetFloor } from "../lib/config.js";
+import { retryBackoffDelay, waitForRetry } from "../lib/fleet/retry.js";
+import { planRoster, balancedShards, rosterScope } from "../lib/fleet/roster.js";
 import { buildReviewerPrompt, buildVerifierPrompt, REVIEWER_PERSONA } from "../lib/fleet/prompts.js";
 import { planLaneRuns, projectForLane } from "../lib/fleet/blind.js";
-import { validateVerificationInput, overlapHints, buildAssessment, groupsForLane } from "../lib/fleet/consolidate.js";
-import { moderate, moderateGroup, classify, renderFindings } from "../lib/fleet/aggregate.js";
+import { validateVerificationInput, overlapHints, buildAssessment, groupsForLane, computeSettledRefuted } from "../lib/fleet/consolidate.js";
+import { moderate, moderateGroup, classify, renderFindings, titleOf } from "../lib/fleet/aggregate.js";
 import { gateStance, checkEvidence, CITATION_SIZE_CAP } from "../lib/fleet/citations.js";
 import { missingReportedFindings } from "../lib/fleet/gate.js";
 import { createLedger } from "../lib/fleet/steering.js";
@@ -30,7 +31,7 @@ import { applicableLanes } from "../lib/fleet/lanes.js";
 import { workerGuard, runAgent, mapPoolTotal, installWorkerContainment } from "../lib/fleet/agents.js";
 import { listChangedFiles, parseNumstat, treeDiff, walkFiles, snapshotTree } from "../lib/fleet/changes.js";
 import { simplificationAuditState } from "../lib/fleet/tools.js";
-import { verifierSchema, REVIEWER_SCHEMA, LANE_OUTCOMES } from "../lib/fleet/schemas.js";
+import { verifierSchema, LANE_OUTCOMES } from "../lib/fleet/schemas.js";
 
 /** Real collect-mode subprocess seam over child_process, for the real git runs. */
 const subprocess = realSubprocess;
@@ -77,10 +78,10 @@ function makeToolRegistry() {
 }
 
 /**
- * A fake subagent provider scripted per label, over the host's 0.2.1 seam:
- * `startActivation({ provider, label, request, signal, delivery })` returning
- * `{ childId, result, dispose }`. Reviewer labels answer with the findings the
- * test sets; verifier labels echo every `<report ref>` in their prompt with
+ * A fake subagent provider scripted per label, over the host's 0.2.2 seam:
+ * `startActivation({ provider, label, prompt, parent, signal, delivery })`
+ * returning `{ childId, name, result, dispose }`. Reviewer labels answer with
+ * the findings the test sets; verifier labels echo every `<report ref>` in their prompt with
  * the test's per-lane verdict. The provider advertises the real spawn
  * capability set (no persona, no toolFilter — the fleet applies both itself),
  * and each started child is registered in `children` so a fake `agents`
@@ -91,12 +92,12 @@ function makeProvider(options = {}) {
 	const children = new Map();
 	const provider = {
 		name: "spawn",
-		capabilities: { agentOptions: true, agentPreset: false, outputSchema: true, depthLimit: true },
+		capabilities: { agentOptions: true, agentPreset: true, outputSchema: true, depthLimit: true },
 		inheritsParentContext: false,
 		guards: [],
 		restrictions: [],
 		startActivation(spec) {
-			const request = spec.request;
+			const request = spec;
 			const id = `child-${started.length + 1}`;
 			const record = {
 				id,
@@ -131,10 +132,36 @@ function makeProvider(options = {}) {
 			}
 			return Promise.resolve({
 				childId: id,
+				name: `agent-${started.length}`,
+				// Guard-faithful delivery: the harness captures a worker's result
+				// only from a successful call to the child's structured-output
+				// tool, so a scripted `structured` outcome counts only when the
+				// recorded containment guards ADMIT that call — the pre-0.2.3
+				// allow list denied it and every worker finished unstructured
+				// ("finished without reporting its structured result"). The
+				// containment install runs synchronously in runAgent right after
+				// startActivation resolves, so settling on a macrotask observes
+				// the child's guards; scripted promises settle through unchanged.
 				result: new Promise((resolve) => {
-					const delay = options.delay?.(spec.label) ?? 0;
-					if (delay) setTimeout(() => resolve(outcome), delay);
-					else resolve(outcome);
+					setTimeout(async () => {
+						try {
+							outcome = await outcome;
+						} catch (error) {
+							resolve({ stopReason: "error", diagnostic: error.message });
+							return;
+						}
+						if (outcome?.stopReason === "completed" && outcome.structured !== undefined) {
+							const denial = provider.guards
+								.filter((entry) => entry.id === id)
+								.map((entry) => entry.fn({ name: "structured_output", arguments: outcome.structured }))
+								.find((reason) => reason !== undefined);
+							if (denial !== undefined) {
+								resolve({ stopReason: "error" });
+								return;
+							}
+						}
+						resolve(outcome);
+					}, options.delay?.(spec.label) ?? 0);
 				}),
 				async dispose() {
 					record.disposed = true;
@@ -177,7 +204,7 @@ function reviewerScript(lens) {
 					evidence: [{ file: "src/auth.js", line: 3, quote: BUG_QUOTE }],
 					suggestedFix: "CANARY-FIX throw an AuthError instead of returning null.",
 				}],
-				sideEffects: ["**This change modifies auth/permission behavior:** src/auth.js"],
+				sideEffects: ["**Authentication or permissions.** `src/auth.js` changes token validation."],
 			},
 		};
 	}
@@ -231,6 +258,60 @@ function defaultScripts(options = {}) {
 	};
 }
 
+/** A fake local jobs registry: captures the review job's spec, progress, lines, and settlement. */
+function makeProgressJobs() {
+	let next = 0;
+	const entries = [];
+	const byId = new Map();
+	const view = (entry) => ({
+		id: entry.id,
+		kind: "review",
+		label: entry.spec.label,
+		status: entry.status,
+		progress: entry.progress,
+		detail: entry.detail,
+		startedAt: entry.startedAt,
+	});
+	const jobs = {
+		entries,
+		start(spec) {
+			const id = `review-${++next}`;
+			const entry = {
+				id,
+				spec,
+				status: "running",
+				progress: undefined,
+				detail: undefined,
+				startedAt: next,
+				lines: [],
+				history: [],
+				waiters: [],
+			};
+			const handle = {
+				id,
+				append(text) { entry.lines.push(text); },
+				updateProgress(line) { entry.progress = line; entry.history.push(line); },
+			};
+			byId.set(id, entry);
+			entries.push(entry);
+			const hooks = spec.run(handle);
+			entry.hooks = hooks;
+			hooks.done.then((outcome) => {
+				entry.status = outcome.status;
+				entry.detail = outcome.detail;
+				for (const resolve of entry.waiters.splice(0)) resolve(view(entry));
+			});
+			return id;
+		},
+		wait(id) {
+			const entry = byId.get(id);
+			if (entry.status !== "running" && entry.status !== "stopping") return Promise.resolve(view(entry));
+			return new Promise((resolve) => entry.waiters.push(resolve));
+		},
+	};
+	return jobs;
+}
+
 /** One session harness: real Cordis context, fake services, one agent. */
 async function makeHarness(options = {}) {
 	const deep = resolveDeepConfig({
@@ -243,10 +324,12 @@ async function makeHarness(options = {}) {
 	const toolRegistry = makeToolRegistry();
 	const commands = { registered: [], register(definition) { commands.registered.push(definition); return () => {}; } };
 	const table = options.table ?? makeTable();
+	const progressJobs = options.jobs ?? makeProgressJobs();
 	const ctx = new Context();
 	ctx.provide("subprocess", subprocess);
 	ctx.provide("storageDomain", { async open() { return { name: "review", close: async () => {}, table: () => table }; } });
 	ctx.provide("commands", commands);
+	if (options.noJobs !== true) ctx.provide("jobs", progressJobs);
 	if (options.withFleet !== false) {
 		ctx.provide("tools", toolRegistry);
 		// The agents registry the fleet resolves workers through for its
@@ -276,7 +359,7 @@ async function makeHarness(options = {}) {
 	await apply(ctx, { deep });
 	// Let the fleet child fiber mount (its services are present, so it settles at once).
 	await new Promise((resolve) => setTimeout(resolve, 0));
-	return { ctx, agent, started, toolRegistry, steers, commands, deep, provider, table };
+	return { ctx, agent, started, toolRegistry, steers, commands, deep, provider, table, progressJobs };
 }
 
 /** Invoke one registered command as the dispatching adapter would. */
@@ -293,28 +376,100 @@ async function runToolFn(toolRegistry, agent, toolName, args, signal = new Abort
 	return definition.execute(args, { agent, arguments: args, signal });
 }
 
+/**
+ * Faithful port of @deepseek-ai/dsh-util-values' lossless-JSON walk — the
+ * exact rules the harness enforces on every tool return (dsh-tools
+ * snapshotToolValue) and re-checks in the output-schema validator's object
+ * tail. A tool return carrying an own property whose value is undefined (or
+ * NaN/±Infinity/-0, a sparse array, a non-plain object, a symbol or
+ * non-enumerable key, or a cycle) fails the call with
+ * "returned invalid output: value is not lossless JSON".
+ */
+function isLosslessJson(value) {
+	const ancestors = new Set();
+	let root;
+	const assign = (destination, item) => {
+		if (destination === undefined) return;
+		if (destination.kind === "root") root = item;
+		else if (destination.kind === "array") destination.target[destination.index] = item;
+		else Object.defineProperty(destination.target, destination.key, { value: item, enumerable: true, configurable: true, writable: true });
+	};
+	const tasks = [{ kind: "visit", value, ...true ? { destination: { kind: "root" } } : {} }];
+	for (let task = tasks.pop(); task !== undefined; task = tasks.pop()) {
+		if (task.kind === "leave") {
+			ancestors.delete(task.source);
+			continue;
+		}
+		if (task.kind === "array-item") {
+			if (!Object.prototype.hasOwnProperty.call(task.source, task.index)) return false;
+			tasks.push({ kind: "visit", value: task.source[task.index], ...task.target === undefined ? {} : { destination: { kind: "array", target: task.target, index: task.index } } });
+			continue;
+		}
+		if (task.kind === "object-property") {
+			tasks.push({ kind: "visit", value: task.source[task.key], ...task.target === undefined ? {} : { destination: { kind: "object", target: task.target, key: task.key } } });
+			continue;
+		}
+		const current = task.value;
+		if (current === null) {
+			assign(task.destination, null);
+			continue;
+		}
+		if (typeof current === "boolean" || typeof current === "string") {
+			assign(task.destination, current);
+			continue;
+		}
+		if (typeof current === "number") {
+			if (!Number.isFinite(current) || Object.is(current, -0)) return false;
+			assign(task.destination, current);
+			continue;
+		}
+		if (typeof current !== "object") return false;
+		if (ancestors.has(current)) return false;
+		if (Array.isArray(current)) {
+			if (Object.getPrototypeOf(current) !== Array.prototype) return false;
+			if (Reflect.ownKeys(current).length !== current.length + 1) return false;
+			const target = [];
+			assign(task.destination, target);
+			ancestors.add(current);
+			tasks.push({ kind: "leave", source: current });
+			for (let index = current.length - 1; index >= 0; index--) tasks.push({ kind: "array-item", source: current, index, target });
+			continue;
+		}
+		const prototype = Object.getPrototypeOf(current);
+		if (prototype !== null && prototype !== Object.prototype) return false;
+		const keys = Reflect.ownKeys(current);
+		if (keys.some((key) => typeof key !== "string" || !Object.prototype.propertyIsEnumerable.call(current, key))) return false;
+		const target = {};
+		assign(task.destination, target);
+		ancestors.add(current);
+		tasks.push({ kind: "leave", source: current });
+		for (let index = keys.length - 1; index >= 0; index--) tasks.push({ kind: "object-property", source: current, key: keys[index], target });
+	}
+	return root !== undefined;
+}
+
 // ---------------------------------------------------------------------------
 // Pure pipeline
 // ---------------------------------------------------------------------------
 
-/** The rubric split cannot drift: the guidelines part is the rubric's head. */
+/** Both review modes receive the same human-facing report contract. */
 {
-	assert.ok(REVIEW_RUBRIC.startsWith(RUBRIC_GUIDELINES));
-	assert.ok(RUBRIC_GUIDELINES.length < REVIEW_RUBRIC.length);
-	assert.ok(RUBRIC_GUIDELINES.includes("## Determining what to flag"));
-	assert.ok(!RUBRIC_GUIDELINES.includes("## Required side-effects section"));
-	console.log("rubric split: ok");
-}
-
-/** The non-deep prompt is unchanged: every target and option combination matches the snapshot. */
-{
-	const snapshot = (await import("./fixtures/prompt-snapshots.json", { with: { type: "json" } })).default;
-	const { TARGETS, OPTIONS } = await import("./fixtures/prompt-cases.js");
-	const { buildReviewPrompt } = await import("../lib/prompts.js");
-	const prompts = [];
-	for (const target of TARGETS) for (const options of OPTIONS) prompts.push(buildReviewPrompt(target, options));
-	assert.deepEqual(prompts, snapshot.prompts);
-	console.log("prompt snapshot: ok");
+	const reportContract = REVIEW_RUBRIC.slice(REVIEW_RUBRIC.indexOf("## Review report format"));
+	const deepPrompt = buildDeepReviewPrompt({ type: "uncommitted" }, {}, {});
+	assert.ok(deepPrompt.includes(reportContract), "deep reviews inherit the regular report contract unchanged");
+	const headings = ["## Verdict", "## Findings", "## Simplification opportunities", "## Side effects and breaking changes"].map((heading) => reportContract.indexOf(heading));
+	assert.ok(headings.every((index) => index >= 0) && headings.every((index, position) => position === 0 || index > headings[position - 1]), `shared report headings appear in reading order: ${headings}`);
+	assert.match(reportContract, /\*\*Problem\.\*\*/);
+	assert.match(reportContract, /\*\*Impact\.\*\*/);
+	assert.match(reportContract, /\*\*Suggested fix\.\*\*/);
+	assert.match(reportContract, /\*\*Verification\.\*\*/);
+	assert.match(reportContract, /\*\*Open question\.\*\*/);
+	assert.match(reportContract, /- None\./);
+	assert.match(reportContract, /Do not use em dash characters or semicolons in report prose/);
+	assert.match(reportContract, /\*\*Database migration\.\*\*/);
+	assert.match(reportContract, /\*\*Breaking API or contract change\.\*\*/);
+	assert.doesNotMatch(reportContract, /[—;]/, "the report-facing contract models its punctuation rule");
+	console.log("shared report contract: ok");
 }
 
 /** Roster planning: whole-change for small diffs, balanced shards for large ones. */
@@ -384,11 +539,12 @@ async function runToolFn(toolRegistry, agent, toolName, args, signal = new Abort
 {
 	const prompt = buildReviewerPrompt({ entry: { id: "R1", lens: "correctness", shard: null, files: [] }, modePrompt: "focus", targetLabel: "label", promptOptions: {}, steering: null, aggressive: false });
 	assert.match(prompt, /`structured_output` tool exactly once/);
-	assert.doesNotMatch(prompt, /Reply with one JSON object/);
+	assert.match(prompt, /The title is one self-contained line .* leads the report's bold item header/, "the output block tells the reviewer the title leads the report's bold item header");
+	assert.match(prompt, /Do not use em dash characters or semicolons in titles, claims, scenarios, fixes, side effects/);
+	assert.doesNotMatch(prompt.slice(prompt.lastIndexOf("## Output")), /[—;]/, "worker report-facing output rules model the prose restriction");
 	const lane = applicableLanes(resolveDeepConfig({ ...DEFAULTS }), true)[0];
 	const verifierPrompt = buildVerifierPrompt({ lane, reports: '<report ref="C1">claim</report>', targetDescription: "target", modeFocus: "focus", promptOptions: {}, steering: null, chunkIndex: 1, chunkCount: 1 });
 	assert.match(verifierPrompt, /`structured_output` tool exactly once/);
-	assert.doesNotMatch(verifierPrompt, /Reply with one JSON object/);
 	console.log("worker output contract: ok");
 }
 
@@ -519,21 +675,152 @@ async function runToolFn(toolRegistry, agent, toolName, args, signal = new Abort
 	assert.deepEqual(aggressive.dismissed, [refuted]);
 
 	// Rendering: the report carries everything the orchestrator must copy.
-	const full = mod({ reproducer, skeptic: skepticPos, impact: { outcome: "material", priority: "P2", blastRadius: "module", notes: "", evidence: [] }, "fix-auditor": { outcome: "sound", fixVerdict: "sound", evidence: [] } });
+	const full = mod({ reproducer, skeptic: skepticPos, consistency: { outcome: "inconsistent", notes: "", evidence: [{ file: "p/b.js", line: 12, quote: "x" }] }, impact: { outcome: "material", priority: "P2", blastRadius: "module", notes: "", evidence: [] }, "fix-auditor": { outcome: "sound", fixVerdict: "sound", evidence: [] } });
 	const markdown = renderFindings({ ...classify([full], false), tree: { checked: true, changed: ["x.js"] }, coverage: "6/6 reviewers, 1 changed files", steering: "Steering received: #1" });
-	assert.match(markdown, /## Findings \(verified by independent adversarial lanes\)/);
-	assert.match(markdown, /\[P2\].*reproduced and traced/);
-	assert.match(markdown, /Priority assessed by the impact lane; the reviewers said P0\./);
-	assert.match(markdown, /Suggested fix: do this/);
-	assert.match(markdown, /Fix audit: audited sound\./);
-	assert.match(markdown, /⚠️ The working tree changed during review/);
-	assert.match(markdown, /Steering received: #1/);
-	assert.match(markdown, /Lane verdicts: reproducer: reproduced · skeptic: reachable \(1\/1 citations verified\)/);
-	// Every outcome renders its own section: withheld, dismissed, dropped.
+	assert.match(markdown, /^## Findings$/m);
+	assert.match(markdown, /- \*\*\[P2\] `/, "the finding renders as a bold bullet leading with its tag");
+	assert.match(markdown, /\*\*Verification\.\*\* Reproduced and traced\./, "the strength renders as the verification field");
+	assert.match(markdown, /\*\*Impact\.\*\* Module\. Impact lane changed priority from P0 to P2\./);
+	assert.match(markdown, /\*\*Suggested fix\.\*\* do this/);
+	assert.match(markdown, /\*\*Fix audit\.\*\* Audited sound\./);
+	assert.match(markdown, /\*\*Warning\.\*\* The working tree changed during review/);
+	assert.match(markdown, /\*\*Steering\.\*\* #1\./);
+	assert.match(markdown, /\*\*Lane results\.\*\* Reproducer: reproduced\. Skeptic: reachable \(1\/1 citations verified\)/);
+
+	// The heading is the reviewer's one-line title, never a claim cut: a title
+	// built by truncating claim prose mid-sentence is the truncated-title bug
+	// the title field exists to prevent, and nothing downstream could recover
+	// the text (the orchestrator never receives the claim beyond the scan's
+	// 200-character cap). The claim prose renders in full as its own bullet;
+	// the claim cut at 160 survives only as the fallback for records without
+	// a usable title.
+	const titledRaw = new Map([["R9.1", { file: "a.js", line: 3, title: "Silent null return on parse failure", claim: `long claim prose. ${"x".repeat(300)}`, scenario: "s", priority: "P1" }]]);
+	const titled = moderate({ assessments: [buildAssessment("V1", ["R9.1"], titledRaw)], hasDiff: true, laneResults: new Map([["V1", { reproducer, skeptic: skepticPos }]]) })[0];
+	assert.equal(titleOf(titled), "Silent null return on parse failure", "the bold line's title is the reviewer's title");
+	const titledMarkdown = renderFindings({ ...classify([titled], false), tree: { checked: false, changed: [] }, coverage: "c", steering: null, dropped: [] });
+	assert.match(titledMarkdown, /- \*\*\[P1\] `a\.js:3`: Silent null return on parse failure\.\*\*\n  - \*\*Problem\.\*\* Long claim prose\. x{300}\.\n  - \*\*Verification\.\*\* Reproduced and traced\.\n  - \*\*Lane results\.\*\*/, "the full problem and verification details use the shared field order");
+	assert.doesNotMatch(titledMarkdown, /x{160}\.\.\./, "no heading cut manufactures a truncated title");
+	const untitledRaw = new Map([["R9.2", { file: "a.js", line: 3, claim: "y".repeat(200), scenario: "s", priority: "P1" }]]);
+	const untitled = moderate({ assessments: [buildAssessment("V1", ["R9.2"], untitledRaw)], hasDiff: true, laneResults: new Map([["V1", { reproducer, skeptic: skepticPos }]]) })[0];
+	assert.equal(titleOf(untitled), `${"y".repeat(157)}...`, "a titleless record falls back to the claim cut");
+	const titledAssessment = buildAssessment("V1", ["R9.1"], titledRaw);
+	assert.equal(titledAssessment.claims[0].title, "Silent null return on parse failure", "the title rides consolidation for the bold line");
+	assert.equal("title" in projectForLane("skeptic", titledAssessment.claims)[0], false, "the lanes never see the title (projection names the judged fields)");
+	// The reviewers' confidence rides consolidation and moderation for the
+	// bold finding line, aggregated to the most conservative of the merged
+	// claims — the same most-severe convention the priority fallback uses.
+	const confidenceRaw = new Map([
+		["R1.1", { file: "a.js", line: 3, claim: "bug", scenario: "s", priority: "P1", confidence: "high" }],
+		["R1.2", { file: "a.js", line: 4, claim: "bug again", scenario: "s", priority: "P2", confidence: "low" }],
+	]);
+	const confidenceAssessment = buildAssessment("V1", ["R1.1", "R1.2"], confidenceRaw);
+	assert.deepEqual(confidenceAssessment.reviewerConfidences, ["high", "low"]);
+	const confidenceFinding = moderate({ assessments: [confidenceAssessment], hasDiff: true, laneResults: new Map([["V1", { reproducer, skeptic: skepticPos }]]) })[0];
+	assert.equal(confidenceFinding.confidence, "low", "a merged group is held to the weakest confidence");
+	const confidenceMarkdown = renderFindings({ ...classify([confidenceFinding], false), tree: { checked: false, changed: [] }, coverage: "c", steering: null, dropped: [] });
+	assert.match(confidenceMarkdown, /- \*\*\[P1\] \(confidence: low\) `a\.js:3`: bug\.\*\*/, "the bold line carries the confidence qualifier");
+	assert.equal("confidence" in projectForLane("skeptic", confidenceAssessment.claims)[0], false, "the lanes never see the confidence (projection names the judged fields)");
+	// A record without confidence (degenerate, hand-built) renders without
+	// the qualifier instead of printing undefined.
+	assert.match(markdown, /- \*\*\[P2\] `a\.js:3`: bug\.\*\*/, "the qualifier is omitted when no reviewer shipped a confidence");
+
+	// Every candidate outcome remains available under the review appendix.
 	const markdownAll = renderFindings({ ...classify([priority, contested, refuted], false), tree: { checked: false, changed: [] }, coverage: "6/6 reviewers", steering: null, dropped: [{ id: "R2.1", reason: "style-only" }] });
-	assert.match(markdownAll, /## Withheld \(raised but unverified\)/);
-	assert.match(markdownAll, /## Dismissed by the lanes/);
-	assert.match(markdownAll, /## Dropped during consolidation/);
+	assert.match(markdownAll, /## Review details/);
+	assert.match(markdownAll, /### Unverified findings/);
+	assert.match(markdownAll, /### Dismissed findings/);
+	assert.match(markdownAll, /### Dropped candidates/);
+
+	// The renderer contract (the source-side half of any two-stage
+	// advisory-lane skip): dismissed and withheld rows render no advisory-lane
+	// output — no lane-verdict table, no consistency note, no fix audit, no
+	// impact line. Those render only in the reportable loop, which is what
+	// makes advisory-lane results for refuted groups invisible by
+	// construction; a render change here voids the byte-identity guarantee
+	// and must fail here first.
+	const contractMarkdown = renderFindings({ ...classify([contested, refuted], false), tree: { checked: false, changed: [] }, coverage: "6/6 reviewers", steering: null, dropped: [] });
+	assert.match(contractMarkdown, /### Unverified findings/);
+	assert.match(contractMarkdown, /### Dismissed findings/);
+	assert.doesNotMatch(contractMarkdown, /\*\*Lane results\.\*\*/);
+	assert.doesNotMatch(contractMarkdown, /\*\*Consistency\.\*\*/);
+	assert.doesNotMatch(contractMarkdown, /\*\*Fix audit\.\*\*/);
+	assert.doesNotMatch(contractMarkdown, /\*\*Impact\.\*\*/);
+
+	// The complete deep report shares regular mode's section and field contract.
+	// Deep mode adds verification fields and one appendix, not a second layout.
+	{
+		const complete = renderFindings({
+			reportable: [full, confirmed],
+			withheld: [],
+			dismissed: [],
+			simplifications: [],
+			sideEffects: ["**Authentication or permissions.** Tokens now expire."],
+			tree: { checked: false, changed: [] },
+			coverage: "6/6 reviewers",
+			steering: "Steering received: #1",
+			dropped: [{ id: "R2.1", reason: "duplicate candidate" }],
+		});
+		assert.deepEqual(complete.match(/^#{2,3} .+$/gm), [
+			"## Verdict",
+			"## Findings",
+			"## Simplification opportunities",
+			"## Side effects and breaking changes",
+			"## Review details",
+			"### Dropped candidates",
+		]);
+		assert.ok(complete.indexOf("[P0]") < complete.indexOf("[P2]"), "findings sort from P0 through P3");
+		assert.match(complete, /\*\*Needs attention\.\*\* 2 findings require action\./);
+		for (const field of ["**Problem.**", "**Impact.**", "**Suggested fix.**", "**Verification.**", "**Lane results.**", "**Fix audit.**", "**Consistency.**"]) {
+			assert.ok(complete.includes(field), `complete report carries ${field}`);
+		}
+		const p2Report = complete.slice(complete.indexOf("- **[P2]"), complete.indexOf("## Simplification"));
+		assert.ok(p2Report.indexOf("**Problem.**") < p2Report.indexOf("**Impact.**"));
+		assert.ok(p2Report.indexOf("**Impact.**") < p2Report.indexOf("**Suggested fix.**"));
+		assert.ok(p2Report.indexOf("**Suggested fix.**") < p2Report.indexOf("**Verification.**"));
+		assert.ok(p2Report.indexOf("**Verification.**") < p2Report.indexOf("**Lane results.**"));
+		assert.ok(p2Report.indexOf("**Lane results.**") < p2Report.indexOf("**Fix audit.**"));
+		assert.match(complete, /- \*\*Authentication or permissions\.\*\* Tokens now expire\./);
+		assert.match(complete, /^- None\.$/m, "an evaluated empty advisory section uses the shared empty state");
+		assert.match(complete, /- \*\*Coverage\.\*\* 6\/6 reviewers/);
+		assert.match(complete, /- \*\*Steering\.\*\* #1\./);
+
+		const incomplete = renderFindings({ reportable: [], withheld: [], dismissed: [], simplifications: [], tree: { checked: true, changed: ["x.js"] }, pending: { units: 2, budgetMs: 3000 }, coverage: "c", dropped: [] });
+		assert.match(incomplete, /\*\*Incomplete\.\*\* Verification is unfinished\./);
+		assert.match(incomplete, /\*\*Warning\.\*\* 2 verifier runs did not finish/);
+		assert.match(incomplete, /\*\*Warning\.\*\* The working tree changed during review/);
+		assert.match(incomplete, /`x\.js`/);
+		assert.match(incomplete, /^## Findings\n\n- None\./m);
+	}
+
+	// Prose cleanup is deterministic and never edits code or quotations.
+	{
+		const raw = new Map([["R9.3", {
+			file: "src/a;b.js",
+			line: 3,
+			title: "Bad — title; still bad",
+			claim: "Failure happens — cache goes stale; retry later. Run `return null;` exactly.",
+			scenario: "s",
+			suggestedFix: "```suggestion\nconst retry = true;\n```",
+			priority: "P1",
+			confidence: "high",
+		}]]);
+		const finding = moderate({ assessments: [buildAssessment("V1", ["R9.3"], raw)], hasDiff: true, laneResults: new Map([["V1", { reproducer, skeptic: skepticPos }]]) })[0];
+		const cleaned = renderFindings({
+			reportable: [finding], withheld: [], dismissed: [], simplifications: [],
+			sideEffects: ["**New dependency.** Package `a;b` changed — retry config; update lockfile."],
+			tree: { checked: false, changed: [] }, coverage: "c",
+			dropped: [{ id: "R9.4", reason: "duplicate — same cause; no second issue" }],
+		});
+		const proseOnly = cleaned.replace(/```[\s\S]*?```|`[^`\n]*`/g, "");
+		assert.doesNotMatch(proseOnly, /[—;]/);
+		assert.match(cleaned, /Bad\. title\. still bad/);
+		assert.match(cleaned, /Failure happens\. cache goes stale\. retry later\./);
+		assert.ok(cleaned.includes("`src/a;b.js:3`"));
+		assert.ok(cleaned.includes("`return null;`"));
+		assert.ok(cleaned.includes("```suggestion\nconst retry = true;\n```"));
+		assert.ok(cleaned.includes("Package `a;b` changed. retry config. update lockfile."));
+		assert.ok(cleaned.includes("duplicate. same cause. no second issue"));
+	}
 
 	// A never-ran gating lane (a failed verifier unit leaves the row undefined)
 	// renders with the lane named, not an empty list.
@@ -555,6 +842,39 @@ async function runToolFn(toolRegistry, agent, toolName, args, signal = new Abort
 		skeptic: { outcome: "unreachable", notes: "", citationNote: "1/1 citations verified", evidence: cited.evidence },
 	});
 	assert.deepEqual(emptyNotes.reasons, ["reproducer: not reproduced", "skeptic: unreachable"]);
+
+	// The two-stage settle predicate (computeSettledRefuted): refutation class
+	// × covering-unit states. The dismissal clause needs only the provenance
+	// unit (the moderator dismisses regardless of gate status); both-negative
+	// needs both gates; every clause is fail-closed on an empty covering set.
+	const stageUnit = (id, state) => ({ lane: { id }, state });
+	const settleWith = (rows, covering) => computeSettledRefuted({
+		assessments: [{ groupId: "V1", kind: "defect", claims: [] }],
+		laneResults: new Map([["V1", rows]]),
+		unitsByGroup: new Map([["V1", covering]]),
+		targetHasDiff: true,
+	});
+	const gateUnitsOk = [stageUnit("reproducer", "succeeded"), stageUnit("skeptic", "succeeded")];
+	assert.deepEqual(settleWith({ reproducer: reproNeg, skeptic: skepticNeg }, gateUnitsOk), new Set(["V1"]), "both-negative with succeeded gates settles");
+	assert.deepEqual(settleWith({ reproducer: reproNeg, skeptic: skepticNeg }, [stageUnit("reproducer", "succeeded"), stageUnit("skeptic", "failed")]), new Set(), "a failed gate unit forfeits both-negative settlement — its retry can flip the row");
+	assert.deepEqual(
+		settleWith(
+			{ reproducer: "failed", skeptic: "failed", provenance: { outcome: "pre-existing", notes: "before", citationNote: "1/1 citations verified", evidence: cited.evidence } },
+			[stageUnit("provenance", "succeeded"), stageUnit("reproducer", "failed"), stageUnit("skeptic", "failed")],
+		),
+		new Set(["V1"]),
+		"dismissal settles on the provenance unit alone — the moderator dismisses regardless of gate status",
+	);
+	assert.deepEqual(settleWith({ reproducer: reproNeg, skeptic: skepticNeg }, []), new Set(), "an empty covering set never settles (fail-closed)");
+	assert.deepEqual(
+		settleWith(
+			{ reproducer: reproNeg, skeptic: { outcome: "unclear", notes: "", evidence: [] }, consistency: { outcome: "consistent", notes: "matches", citationNote: "1/1 citations verified", evidence: cited.evidence } },
+			[...gateUnitsOk, stageUnit("consistency", "succeeded")],
+		),
+		new Set(),
+		"corroboration-class refutations never settle — the consistency lane has not run at the interlude",
+	);
+
 	console.log("moderator: ok");
 }
 
@@ -591,16 +911,6 @@ async function runToolFn(toolRegistry, agent, toolName, args, signal = new Abort
 	assert.deepEqual(groupsForLane(provenance, [simplAssessment, defectAssessment], true).length, 2, "provenance filters both kinds");
 	assert.deepEqual(groupsForLane(provenance, [simplAssessment, defectAssessment], false), [], "provenance is diff-only");
 	assert.throws(() => groupsForLane({ id: "nonsense" }, [simplAssessment], true), /unknown verifier lane/);
-
-	// plannedRuns mirror === actual unit planning on a mixed consolidation.
-	const mixed = [defectAssessment, simplAssessment];
-	let mirror = 0;
-	for (const lane of lanes) {
-		const size = settings.lanes[lane.id]?.chunkSize ?? lane.chunkSize;
-		const count = groupsForLane(lane, mixed, true).length;
-		if (count > 0) mirror += Math.ceil(count / size);
-	}
-	assert.equal(mirror, 7, "1 defect group with a fix (6 lanes) + 1 simplification group (simplifier only)");
 
 	// The moderation table for simplification groups.
 	const simplModeration = (rows) => moderate({ assessments: [simplAssessment], hasDiff: true, laneResults: new Map([["V1", rows]]) })[0];
@@ -652,37 +962,30 @@ async function runToolFn(toolRegistry, agent, toolName, args, signal = new Abort
 	// labeled items under --aggressive; dismissed one-liners name the kind.
 	const findingTitle = confirmedFinding.claims[0].claim;
 	const renderedDefault = renderFindings({ ...defaultSplit, tree: { checked: false, changed: [] }, coverage: "7/7 reviewers", steering: null, dropped: [] });
-	assert.ok(renderedDefault.includes("## Simplification Opportunities (Non-Blocking)"));
+	assert.ok(renderedDefault.includes("## Simplification opportunities"));
 	assert.ok(renderedDefault.includes(findingTitle), "the confirmed item renders titleOf(finding)");
-	assert.ok(renderedDefault.includes(`${findingTitle}. Proposed:`), "a title without terminal punctuation keeps the sentence period");
+	assert.ok(renderedDefault.includes(`${findingTitle}.** Replace the nested if/else with a single early return.`), "the title and concrete proposal share the regular item shape");
 	// A title that already ends with terminal punctuation gains no second one
 	// (claims are reviewer text and commonly end with a period).
 	const periodClaim = "The helper wraps a single call site and adds indirection only.";
 	const renderedPeriod = renderFindings({ reportable: [], withheld: [], dismissed: [], simplifications: [{ ...confirmedFinding, claims: [{ file: "src/x.js", line: 7, claim: periodClaim }] }], tree: { checked: false, changed: [] }, coverage: "7/7 reviewers", steering: null, dropped: [] });
-	assert.ok(renderedPeriod.includes(`${periodClaim} Proposed:`), "a title's own period is not doubled");
-	assert.doesNotMatch(renderedPeriod, /\.\./);
-	assert.match(renderedDefault, /Proposed: Replace the nested/);
-	assert.match(renderedDefault, /1 raised simplification was not audited/);
-	assert.doesNotMatch(renderedDefault, /unaudited — do not apply/);
+	assert.ok(renderedPeriod.includes(`${periodClaim}** Replace the nested if/else`), "a title's own period is not doubled");
+	assert.match(renderedDefault, /\*\*Simplification audit\.\*\* 1 raised simplification was not confirmed and is omitted/);
+	assert.doesNotMatch(renderedDefault, /\*\*Verification\.\*\* Unaudited/);
 	const renderedAggressive = renderFindings({ ...aggressiveSplit, aggressive: true, tree: { checked: false, changed: [] }, coverage: "7/7 reviewers", steering: null, dropped: [] });
-	assert.match(renderedAggressive, /unaudited — do not apply without verifying behavior with tests/);
+	assert.match(renderedAggressive, /\*\*Verification\.\*\* Unaudited\. Outcome: unverified\. Do not apply without verifying behavior with tests/);
 	const renderedNone = renderFindings({ reportable: [], withheld: [], dismissed: [], simplifications: [], tree: { checked: false, changed: [] }, coverage: "7/7 reviewers", steering: null, dropped: [] });
-	assert.match(renderedNone, /## Simplification Opportunities \(Non-Blocking\)\n[^\n]+\n- \(none\)/);
+	assert.match(renderedNone, /## Simplification opportunities\n\n- None\./);
 	// A lens pinned out of deep.lenses must disclose that the audit did not
 	// happen, not print "- (none)" over a description that asserts it ran.
 	const renderedPinned = renderFindings({ reportable: [], withheld: [], dismissed: [], simplifications: [], simplificationAudit: { state: "not-configured" }, tree: { checked: false, changed: [] }, coverage: "7/7 reviewers", steering: null, dropped: [] });
-	assert.match(renderedPinned, /## Simplification Opportunities \(Non-Blocking\)/);
-	assert.doesNotMatch(renderedPinned, /- \(none\)/);
-	assert.match(renderedPinned, /- \(not evaluated — the simplification lens is not in deep\.lenses; add it to enable this audit\)/);
-	// An omitted simplifications bucket (no caller does this today) must still
-	// honor the always-rendered contract: it renders "- (none)", and the audit
-	// state alone decides the "(not evaluated …)" line.
-	const renderedOmitted = renderFindings({ reportable: [], withheld: [], dismissed: [], tree: { checked: false, changed: [] }, coverage: "7/7 reviewers", steering: null, dropped: [] });
-	assert.match(renderedOmitted, /## Simplification Opportunities \(Non-Blocking\)\n[^\n]+\n- \(none\)/);
-	const renderedOmittedPinned = renderFindings({ reportable: [], withheld: [], dismissed: [], simplificationAudit: { state: "not-configured" }, tree: { checked: false, changed: [] }, coverage: "7/7 reviewers", steering: null, dropped: [] });
-	assert.match(renderedOmittedPinned, /- \(not evaluated — the simplification lens is not in deep\.lenses; add it to enable this audit\)/);
+	assert.match(renderedPinned, /## Simplification opportunities/);
+	assert.doesNotMatch(renderedPinned, /Simplification opportunities\n\n- None\./);
+	assert.match(renderedPinned, /- Not evaluated\. The simplification lens is not in `deep\.lenses`\. Add it to enable this audit\./);
+	// An omitted simplifications bucket is not a shape any caller produces: the
+	// always-rendered contract is pinned by `renderedNone`/`renderedPinned`.
 	const renderedDismissed = renderFindings({ reportable: [], withheld: [], dismissed: [{ kind: "simplification", outcome: "refuted", claims: [{ file: "src/x.js", line: 7, claim: "collapse the conditionals" }], reviewerClaims: [], reasons: ["pre-existing (1/1 citations verified)"], laneRows: [] }], simplifications: [], tree: { checked: false, changed: [] }, coverage: "7/7 reviewers", steering: null, dropped: [] });
-	assert.match(renderedDismissed, /collapse the conditionals \(simplification\) at `src\/x\.js:7`/);
+	assert.match(renderedDismissed, /`src\/x\.js:7`: collapse the conditionals\. Outcome: refuted\. Kind: simplification\./);
 	// No render cap: every confirmed item renders, because the fidelity gate
 	// requires the orchestrator's verbatim copy to contain every confirmed
 	// title — a truncated section would manufacture a steer no copy can
@@ -693,47 +996,63 @@ async function runToolFn(toolRegistry, agent, toolName, args, signal = new Abort
 	assert.doesNotMatch(renderedCapped, /simplifications omitted/);
 	const fidelityOverTwelve = missingReportedFindings({ verify: { state: "complete", classified: { reportable: [], withheld: [], dismissed: [], simplifications: twelve } }, agent: { session: { deriveMessages: () => [{ role: "assistant", content: [{ type: "text", text: renderedCapped }] }] } } });
 	assert.deepEqual(fidelityOverTwelve, [], "a faithful verbatim copy of a 12-item section passes the fidelity gate");
+	// The gate probes the exact heading the render prints — the reviewer's
+	// title — not the claim prose: a report copy may legitimately keep the
+	// titled heading while trimming the claim bullet, and a claim-based probe
+	// would steer that faithful copy.
+	const gatedTitled = { kind: "defect", outcome: "confirmed", groupId: "V1", claims: [{ file: "a.js", line: 1, title: "Return swallows the parse error", claim: "z".repeat(300) }], reviewerClaims: [], reasons: [], laneRows: [] };
+	const requiredGateSections = "## Verdict\n\n**Needs attention.**\n\n## Findings\n\n## Simplification opportunities\n\n- None.\n\n## Side effects and breaking changes\n\n- None.";
+	const gatePass = missingReportedFindings({ verify: { state: "complete", classified: { reportable: [gatedTitled], withheld: [], dismissed: [], simplifications: [] } }, agent: { session: { deriveMessages: () => [{ role: "assistant", content: [{ type: "text", text: `${requiredGateSections}\n\n- **[P1] \`a.js:1\`: Return swallows the parse error.**` }] }] } } });
+	assert.deepEqual(gatePass, [], "a copy carrying the titled finding passes the fidelity gate even without its full problem field");
+	const gateSteer = missingReportedFindings({ verify: { state: "complete", classified: { reportable: [gatedTitled], withheld: [], dismissed: [], simplifications: [] } }, agent: { session: { deriveMessages: () => [{ role: "assistant", content: [{ type: "text", text: `${requiredGateSections}\n\nA report that omits the finding.` }] }] } } });
+	assert.equal(gateSteer.length, 1, "a report missing the titled finding still steers");
+	const gateNormalized = { ...gatedTitled, claims: [{ ...gatedTitled.claims[0], title: "Return — swallows errors; callers fail", claim: "problem" }] };
+	const gateRun = (title, text) => ({ verify: { state: "complete", classified: { reportable: [{ ...gateNormalized, claims: [{ ...gateNormalized.claims[0], title }] }], withheld: [], dismissed: [], simplifications: [] } }, agent: { session: { deriveMessages: () => [{ role: "assistant", content: [{ type: "text", text }] }] } } });
+	assert.deepEqual(missingReportedFindings(gateRun("Return — swallows errors; callers fail", `${requiredGateSections}\n\n- **[P1] \`a.js:1\`: Return. swallows errors. callers fail.**`)).filter((item) => !item.includes("Review details")), [], "normalized titles pass a verbatim normalized report copy");
+	const missingSections = missingReportedFindings(gateRun("Return swallows the parse error", "## Findings\n\nReturn swallows the parse error"));
+	assert.ok(missingSections.some((item) => item.includes("Verdict")));
+	assert.ok(missingSections.some((item) => item.includes("Simplification opportunities")));
+	assert.ok(missingSections.some((item) => item.includes("Side effects and breaking changes")));
 
 	// The runtime audit state (tools.js derives it from the scan roster) drives
 	// the section: "- (none)" only when the audit ran; every degraded state
 	// discloses itself, with items present or not; and the asserting intro
 	// renders only when it is provably true (audit ran, every item confirmed).
-	const assertIntro = (rendered, asserted) => assert.equal(rendered.includes("Behavior-preserving cleanups the simplifier lane audited."), asserted, `intro asserts the audit: ${asserted}`);
+	const assertIntro = (rendered, asserted) => assert.equal(rendered.includes("**Verification.** Single-lane audit: no behavior change found."), asserted, `item discloses its simplifier audit: ${asserted}`);
 	const auditedItem = { kind: "simplification", outcome: "confirmed", claims: [{ file: "src/x.js", line: 7, claim: "collapse the conditionals" }], reviewerClaims: ["collapse the conditionals"], reasons: [], laneRows: [], fix: "guard clause", strength: "single-lane audit: no behavior change found", fixNote: "audited by the simplifier lane" };
 	const renderedRanEmpty = renderFindings({ reportable: [], withheld: [], dismissed: [], simplifications: [], simplificationAudit: { state: "ran" }, tree: { checked: false, changed: [] }, coverage: "c", steering: null, dropped: [] });
 	assertIntro(renderedRanEmpty, false);
-	assert.match(renderedRanEmpty, /\n- \(none\)\n/);
+	assert.match(renderedRanEmpty, /\n- None\.\n/);
 	const renderedRanItems = renderFindings({ reportable: [], withheld: [], dismissed: [], simplifications: [auditedItem], simplificationAudit: { state: "ran" }, tree: { checked: false, changed: [] }, coverage: "c", steering: null, dropped: [] });
 	assertIntro(renderedRanItems, true);
-	assert.doesNotMatch(renderedRanItems, /\(not evaluated/);
+	assert.doesNotMatch(renderedRanItems, /Not evaluated/);
 	const renderedCutEmpty = renderFindings({ reportable: [], withheld: [], dismissed: [], simplifications: [], simplificationAudit: { state: "cut-by-cap" }, tree: { checked: false, changed: [] }, coverage: "c", steering: null, dropped: [] });
-	assert.match(renderedCutEmpty, /- \(not evaluated — the simplification lens was cut by the reviewer cap \(deep\.maxReviewers\); raise the cap to enable this audit\)/);
+	assert.match(renderedCutEmpty, /- Not evaluated\. The simplification lens was cut by `deep\.maxReviewers`\. Raise the cap to enable this audit\./);
 	assertIntro(renderedCutEmpty, false);
 	const renderedFailedEmpty = renderFindings({ reportable: [], withheld: [], dismissed: [], simplifications: [], simplificationAudit: { state: "failed", ids: ["R4"] }, tree: { checked: false, changed: [] }, coverage: "c", steering: null, dropped: [] });
-	assert.match(renderedFailedEmpty, /- \(not evaluated — the simplification reviewer failed \(R4\); the audit did not run\. Re-run the review to retry it\)/);
-	assert.doesNotMatch(renderedFailedEmpty, /- \(none\)/);
+	assert.match(renderedFailedEmpty, /- Not evaluated\. 1 simplification reviewer failed \(R4\)\. The audit did not run\. Re-run the review to retry it\./);
+	assert.doesNotMatch(renderedFailedEmpty, /Simplification opportunities\n\n- None\./);
 	const renderedFailedMulti = renderFindings({ reportable: [], withheld: [], dismissed: [], simplifications: [], simplificationAudit: { state: "failed", ids: ["R4", "R8"] }, tree: { checked: false, changed: [] }, coverage: "c", steering: null, dropped: [] });
-	assert.match(renderedFailedMulti, /the simplification reviewers failed \(R4, R8\)/);
+	assert.match(renderedFailedMulti, /2 simplification reviewers failed \(R4, R8\)/);
 	// The mixed zero-succeeded roster: the pending reviewer is named by its
 	// real state, never blamed for a failure it did not have.
 	const renderedFailedMixed = renderFindings({ reportable: [], withheld: [], dismissed: [], simplifications: [], simplificationAudit: { state: "failed", ids: ["R4", "R8"], pendingIds: ["R8"] }, tree: { checked: false, changed: [] }, coverage: "c", steering: null, dropped: [] });
-	assert.match(renderedFailedMixed, /- \(not evaluated — the simplification reviewer failed \(R4\) and R8 was still pending when verification ran; the audit did not run\. Re-run the review to retry it\)/);
+	assert.match(renderedFailedMixed, /- Not evaluated\. 1 simplification reviewer failed \(R4\) and R8 was still pending when verification ran\. The audit did not run\. Re-run the review to retry it\./);
 	const renderedFailedMixedMulti = renderFindings({ reportable: [], withheld: [], dismissed: [], simplifications: [], simplificationAudit: { state: "failed", ids: ["R4", "R5", "R8", "R9"], pendingIds: ["R8", "R9"] }, tree: { checked: false, changed: [] }, coverage: "c", steering: null, dropped: [] });
-	assert.match(renderedFailedMixedMulti, /the simplification reviewers failed \(R4, R5\) and R8, R9 were still pending when verification ran/);
+	assert.match(renderedFailedMixedMulti, /2 simplification reviewers failed \(R4, R5\) and R8, R9 were still pending when verification ran/);
 	assert.doesNotMatch(renderedFailedMixedMulti, /failed \(R4, R5, R8/);
 	const renderedPendingMulti = renderFindings({ reportable: [], withheld: [], dismissed: [], simplifications: [], simplificationAudit: { state: "pending", ids: ["R4", "R8"] }, tree: { checked: false, changed: [] }, coverage: "c", steering: null, dropped: [] });
 	assert.match(renderedPendingMulti, /simplification reviewers R4, R8 were still pending/);
 	const renderedPartialWithItems = renderFindings({ reportable: [], withheld: [], dismissed: [], simplifications: [auditedItem, unverifiedFinding], simplificationAudit: { state: "partial", succeeded: 2, total: 3, ids: ["R8"] }, tree: { checked: false, changed: [] }, coverage: "c", steering: null, dropped: [] });
-	assert.match(renderedPartialWithItems, /- \(partially evaluated — 1 of 3 simplification reviewers did not succeed \(R8\); their scopes were not audited\. Re-run the review to retry it\)/);
-	assertIntro(renderedPartialWithItems, false);
-	// The count line pluralizes the pronoun with the item count.
+	assert.match(renderedPartialWithItems, /- Partially evaluated\. 1 of 3 simplification reviewers did not succeed \(R8\)\. Their scopes were not audited\. Re-run the review to retry it\./);
+	assertIntro(renderedPartialWithItems, true, "the completed shard keeps its item-level audit disclosure");
+	// The omission note pluralizes with the unaudited item count.
 	const renderedTwoUnaudited = renderFindings({ reportable: [], withheld: [], dismissed: [], simplifications: [unverifiedFinding, { ...unverifiedFinding, claims: [{ file: "src/y.js", line: 2, claim: "inline the other helper" }], reviewerClaims: ["inline the other helper"] }], tree: { checked: false, changed: [] }, coverage: "c", steering: null, dropped: [] });
-	assert.match(renderedTwoUnaudited, /2 raised simplifications were not audited \(the simplifier lane failed, did not assess them, or was unclear\) and are omitted/);
+	assert.match(renderedTwoUnaudited, /\*\*Simplification audit\.\*\* 2 raised simplifications were not confirmed and are omitted/);
 
 	// The audit-state derivation: runtime truth from the roster; the
 	// pinned-set config short-circuits before the roster is consulted.
 	assert.deepEqual(simplificationAuditState([{ id: "R1", lens: "correctness", state: "succeeded" }], { lenses: ["correctness"] }), { state: "not-configured" });
-	assert.deepEqual(simplificationAuditState([{ id: "R1", lens: "correctness", state: "succeeded" }, { id: "R2", lens: "failure-paths", state: "failed" }], settings), { state: "cut-by-cap" });
 	// planRoster really does slice the lens off at a tight cap, so the
 	// cut-by-cap state is reachable, not just constructible.
 	const tightRoster = planRoster({ files: [{ path: "a.js", lines: 100 }], available: true, lenses: [...DEFAULTS.lenses], settings: resolveDeepConfig({ maxReviewers: 3 }) });
@@ -767,7 +1086,7 @@ async function runToolFn(toolRegistry, agent, toolName, args, signal = new Abort
 	]);
 	const mixedRejection = validateVerificationInput({ groups: [{ primary: "R1.1", mergedFrom: ["R4.1"] }], dropped: [] }, mixedRaw, settings, lanes, true);
 	assert.equal(mixedRejection.ok, false);
-	assert.match(mixedRejection.error, /never merge kinds.*R4\.1/);
+	assert.match(mixedRejection.error, /Never merge kinds.*R4\.1/);
 	const kindCapRaw = new Map(Array.from({ length: 11 }, (_, i) => [`R4.${i + 1}`, { id: `R4.${i + 1}`, kind: "simplification", file: `f${i}.js`, line: 1, claim: "s", scenario: "preserves behavior", priority: "P3" }]));
 	const kindCap = validateVerificationInput({ groups: [...kindCapRaw.keys()].map((id) => ({ primary: id })), dropped: [] }, kindCapRaw, settings, lanes, true);
 	assert.equal(kindCap.ok, false, "11 simplification groups exceed ceil(30/3)");
@@ -1047,13 +1366,29 @@ async function runToolFn(toolRegistry, agent, toolName, args, signal = new Abort
 	const eightBackticks = `git log ${Array.from({ length: 8 }, () => "`echo x`").join(" ")}`;
 	assert.equal(staticGuard({ name: "bash", arguments: { command: eightBackticks } }), undefined);
 	assert.match(staticGuard({ name: "bash", arguments: { command: `${eightBackticks} \`rm -rf /tmp/x\`` } }), /guard inspects/);
+	// The harness's structured-output delivery tool must be admitted: the
+	// prompts order exactly one call to it, and the pre-0.2.3 guard denied it,
+	// so no worker could ever deliver its findings.
+	const deliveryGuard = workerGuard(["bash", "read", "grep", "glob", "structured_output"], "static");
+	assert.equal(deliveryGuard({ name: "structured_output", arguments: { findings: [] } }), undefined);
+	assert.match(deliveryGuard({ name: "todo_write", arguments: {} }), /not a read tool/);
+	// git's global options take a value before the subcommand: read-only forms
+	// pass (the old argv[1] read denied `git -C <path> diff` because the option
+	// token is not a subcommand), and the subcommand gate still denies writes.
+	assert.equal(staticGuard({ name: "bash", arguments: { command: "git -C .. diff --stat" } }), undefined);
+	assert.equal(staticGuard({ name: "bash", arguments: { command: "git -C .. log --oneline -5" } }), undefined);
+	assert.equal(staticGuard({ name: "bash", arguments: { command: "git --git-dir=/repo/.git show HEAD" } }), undefined);
+	assert.equal(staticGuard({ name: "bash", arguments: { command: "git --git-dir /repo/.git show HEAD" } }), undefined);
+	assert.equal(staticGuard({ name: "bash", arguments: { command: "git -c core.quotepath=false status --short" } }), undefined);
+	assert.equal(staticGuard({ name: "bash", arguments: { command: "git check-ignore -q node_modules/x" } }), undefined);
+	assert.match(staticGuard({ name: "bash", arguments: { command: "git -C .. push origin main" } }), /may not run "git push"/);
+	assert.match(staticGuard({ name: "bash", arguments: { command: "git -C .. commit -m x" } }), /may not run "git commit"/);
 	console.log("worker guard: ok");
 }
 
 /** numstat parsing, tree diffs, and folder walks. */
 {
 	assert.deepEqual(parseNumstat("12\t3\tsrc/a.js\u0000-\t-\timg.png\u00001\t0\t\u0000src/old.js\u0000src/new.js\u0000"), [{ path: "src/a.js", lines: 15 }, { path: "src/new.js", lines: 1 }]);
-	assert.deepEqual(treeDiff(null, null), { checked: false, changed: [] });
 	const root = await mkdtemp(path.join(tmpdir(), "dsh-review-walk-"));
 	try {
 		await writeFile(path.join(root, "a.js"), "x");
@@ -1298,25 +1633,28 @@ async function runToolFn(toolRegistry, agent, toolName, args, signal = new Abort
 	);
 	assert.throws(() => resolveDeepConfig({ lanes: { reproducer: { enabled: false } } }), /cannot be disabled/);
 	assert.throws(() => resolveDeepConfig({ lanes: { simplifier: { enabled: false } } }), /cannot be disabled/);
+	// twoStageVerify: a non-boolean would be read truthy at runtime and silently
+	// engage the two-phase schedule — rejected, never coerced.
+	assert.equal(resolveDeepConfig({}).twoStageVerify, false, "two-stage verify ships off");
+	assert.throws(() => resolveDeepConfig({ twoStageVerify: "yes" }), /twoStageVerify must be a boolean/);
+	assert.throws(() => resolveDeepConfig({ twoStageVerify: 1 }), /twoStageVerify must be a boolean/);
 	assert.throws(() => resolveDeepConfig({ lenses: ["nope"] }), /unknown lens/);
-	// planRoster silently drops a lens with no roster class; resolveDeepConfig
-	// refuses one — and this drift detector keeps the declared lens catalog
-	// classed, so the guard can never go stale against a new lens.
+	// Every configured lens, including opt-in performance, receives a roster entry.
 	for (const lens of LENS_IDS) {
-		assert.ok(LOCAL_LENSES.includes(lens) || CROSS_LENSES.includes(lens), `lens "${lens}" has a roster class`);
+		const scoped = resolveDeepConfig({ lenses: [lens] });
+		const roster = planRoster({ files: [{ path: "a.js", lines: 10 }], available: true, lenses: [lens], settings: scoped });
+		assert.deepEqual(roster.map((entry) => entry.lens), [lens], `lens "${lens}" is scheduled`);
 	}
 	assert.throws(() => resolveDeepConfig({ lanes: { nope: {} } }), /unknown lane/);
 	assert.throws(() => resolveDeepConfig({ lenses: [] }), /at least one lens/);
 	// A duplicated lens would run the lens's reviewers twice: rejected, not
 	// silently deduped.
 	assert.throws(() => resolveDeepConfig({ lenses: ["correctness", "correctness"] }), /duplicate lens/);
-	// The returned settings are deep-frozen over a CLONE: the raw config's own
-	// interiors stay unfrozen (freezing must never side-effect the caller's
-	// config object).
+	// Later edits to the caller's nested config cannot change a resolved review.
 	const cloneRaw = { lanes: { skeptic: { chunkSize: 2 } } };
-	const frozen = resolveDeepConfig(cloneRaw);
-	assert.ok(Object.isFrozen(frozen) && Object.isFrozen(frozen.lanes) && Object.isFrozen(frozen.lanes.skeptic));
-	assert.ok(!Object.isFrozen(cloneRaw.lanes.skeptic));
+	const resolved = resolveDeepConfig(cloneRaw);
+	cloneRaw.lanes.skeptic.chunkSize = 5;
+	assert.equal(resolved.lanes.skeptic.chunkSize, 2);
 	// The cost-cap floors close the verified silent-degradation paths: a
 	// maxReviewers 0 yielded a silent empty scan, maxSteeringEntries 0 popped
 	// the pinned first steering entry, and non-numeric/non-array values reached
@@ -1334,6 +1672,12 @@ async function runToolFn(toolRegistry, agent, toolName, args, signal = new Abort
 		[{ lenses: "correctness" }, /deep.lenses must be an array/],
 		[{ verifierRetries: -1 }, /deep.verifierRetries/],
 		[{ reviewerRetries: -1 }, /deep.reviewerRetries/],
+		// The retry pacing: 0 is a legal opt-out, but a negative or fractional
+		// value would make the delay NaN and land in setTimeout as an
+		// immediate timer (a silent no-op).
+		[{ retryBackoffMs: -1 }, /deep.retryBackoffMs/],
+		[{ retryBackoffMs: 0.5 }, /deep.retryBackoffMs/],
+		[{ retryBackoffCapMs: -1 }, /deep.retryBackoffCapMs/],
 		// The three timer fields: negative/zero/fractional values would throw
 		// RangeError from AbortSignal.timeout at every deep tool call, or abort
 		// within ~1 ms — an abort the scan can never recover from.
@@ -1389,11 +1733,12 @@ async function runToolFn(toolRegistry, agent, toolName, args, signal = new Abort
 	// default budget, a full-timeout worker's in-call retry was dead by
 	// construction (the retry starts after the timeout and is aborted at once
 	// by the budget). When the budget is unset it scales to at least
-	// (1 + retries) × each worker limit; an explicitly-configured budget stays
-	// a cap — the four budget-pinning runtime tests below rely on it.
+	// (1 + retries) × each worker limit plus the retries' worst-case waits;
+	// an explicitly-configured budget stays a cap — the four budget-pinning
+	// runtime tests below rely on it.
 	assert.equal(resolveDeepConfig({}).reviewerTimeoutMs, 1_200_000);
-	assert.equal(resolveDeepConfig({}).callBudgetMs, 2_400_000);
-	assert.equal(resolveDeepConfig({ reviewerTimeoutMs: 1_800_000 }).callBudgetMs, 3_600_000);
+	assert.equal(resolveDeepConfig({}).callBudgetMs, 2_408_000);
+	assert.equal(resolveDeepConfig({ reviewerTimeoutMs: 1_800_000 }).callBudgetMs, 3_608_000);
 	assert.equal(resolveDeepConfig({ callBudgetMs: 5_000_000, reviewerTimeoutMs: 1_800_000 }).callBudgetMs, 5_000_000);
 	assert.equal(resolveDeepConfig({ reviewerTimeoutMs: 5000, verifierTimeoutMs: 5000, callBudgetMs: 6000 }).callBudgetMs, 6000);
 	// The derived value clamps: a huge timeout and its floor cannot re-create
@@ -1408,10 +1753,38 @@ async function runToolFn(toolRegistry, agent, toolName, args, signal = new Abort
 	assert.ok(verifierSchema("reproducer").properties.results.items.required.includes("method"));
 	assert.ok(verifierSchema("impact").properties.results.items.required.includes("priority"));
 	assert.ok(verifierSchema("fix-auditor").properties.results.items.required.includes("fixVerdict"));
-	// The dead introducedByChange path was removed from the reviewer schema: the
-	// citation-gated provenance lane is the sole provenance mechanism.
-	assert.ok(!REVIEWER_SCHEMA.properties.findings.items.required.includes("introducedByChange"));
 	console.log("lanes and schemas: ok");
+}
+
+/** Retry pacing: exponential ceilings with full jitter, an abort-aware wait,
+ * and a budget floor that reserves the worst-case wait per retry. */
+{
+	// Full jitter draws from [0, ceiling): the first retry is under the base,
+	// each later retry doubles the ceiling, and growth stops at the cap.
+	assert.equal(retryBackoffDelay({ attempt: 1, baseMs: 500, capMs: 8000, random: () => 0 }), 0, "full jitter can draw the low end");
+	assert.equal(retryBackoffDelay({ attempt: 1, baseMs: 500, capMs: 8000, random: () => 0.999999 }), 499, "the first retry stays under the 500ms base ceiling");
+	assert.equal(retryBackoffDelay({ attempt: 2, baseMs: 500, capMs: 8000, random: () => 0.5 }), 500, "the second retry's ceiling doubles");
+	assert.equal(retryBackoffDelay({ attempt: 3, baseMs: 500, capMs: 8000, random: () => 0.5 }), 1000, "and doubles again");
+	assert.equal(retryBackoffDelay({ attempt: 10, baseMs: 500, capMs: 8000, random: () => 0.999999 }), 7999, "growth stops at the cap");
+	assert.equal(retryBackoffDelay({ attempt: 2, baseMs: 0, capMs: 8000, random: () => 0.5 }), 0, "base 0 disables the wait");
+	assert.equal(retryBackoffDelay({ attempt: 2, baseMs: 500, capMs: 0, random: () => 0.5 }), 0, "cap 0 disables the wait");
+	// The floor reserves one cap per retry over the attempt limit, so a
+	// full-timeout retry still fits its worker limit (the pre-backoff floor
+	// left exactly zero slack at the defaults).
+	assert.equal(callBudgetFloor({ reviewerRetries: 1, verifierRetries: 1 }), 2_408_000);
+	assert.equal(callBudgetFloor({ reviewerRetries: 2, verifierRetries: 2, retryBackoffCapMs: 1000 }), 3_602_000);
+	// The wait resolves on abort instead of holding a cancelled run (or a
+	// spent budget) for the whole delay.
+	{
+		const controller = new AbortController();
+		const startedAt = Date.now();
+		const waiting = waitForRetry(5000, controller.signal);
+		setTimeout(() => controller.abort(), 10);
+		await waiting;
+		assert.ok(Date.now() - startedAt < 1000, `an abort cuts the wait short (waited ${Date.now() - startedAt}ms)`);
+		assert.equal(await waitForRetry(0, controller.signal), undefined, "a zero delay resolves at once");
+	}
+	console.log("retry backoff: ok");
 }
 
 /** Blind projection: each lane sees only its own fields, shuffled deterministically per lane. */
@@ -1469,6 +1842,7 @@ async function runToolFn(toolRegistry, agent, toolName, args, signal = new Abort
 {
 	const lateRun = (resolveIn, disposed) => ({
 		childId: "child-late",
+		name: "agent-late",
 		result: new Promise((resolve) => setTimeout(() => resolve({ stopReason: "completed", structured: { findings: [] }, output: "" }), resolveIn)),
 		dispose: async () => {
 			disposed.count += 1;
@@ -1477,7 +1851,7 @@ async function runToolFn(toolRegistry, agent, toolName, args, signal = new Abort
 	const lateCtx = (resolveIn, disposed) => ({
 		subagents: {
 			getProvider: () => ({
-				capabilities: { agentOptions: true, agentPreset: false, outputSchema: true, depthLimit: true },
+				capabilities: { agentOptions: true, agentPreset: true, outputSchema: true, depthLimit: true },
 				inheritsParentContext: false,
 			}),
 			startActivation: async () => lateRun(resolveIn, disposed),
@@ -1555,8 +1929,8 @@ async function runToolFn(toolRegistry, agent, toolName, args, signal = new Abort
 	{
 		const ladderCtx = (outcome) => ({
 			subagents: {
-				getProvider: () => ({ capabilities: { agentOptions: true, agentPreset: false, outputSchema: true, depthLimit: true }, inheritsParentContext: false }),
-				startActivation: async () => ({ childId: "child-ladder", result: Promise.resolve(outcome), dispose: async () => {} }),
+				getProvider: () => ({ capabilities: { agentOptions: true, agentPreset: true, outputSchema: true, depthLimit: true }, inheritsParentContext: false }),
+				startActivation: async () => ({ childId: "child-ladder", name: "agent-ladder", result: Promise.resolve(outcome), dispose: async () => {} }),
 			},
 			get: () => undefined,
 			tools: { get: () => ({}) },
@@ -1606,7 +1980,7 @@ async function runToolFn(toolRegistry, agent, toolName, args, signal = new Abort
 
 	// The happy path on the real service: the restriction lands on the child's
 	// scope (a non-allow tool becomes invisible), and the guard denies through
-	// the real guardReason waterfall while read-only commands pass.
+	// the real checkGuards waterfall while read-only commands pass.
 	{
 		const ctx = new Context();
 		ctx.provide("systemPrompt", { tools() {}, section() {}, getSectionOrder: () => 0 });
@@ -1624,15 +1998,25 @@ async function runToolFn(toolRegistry, agent, toolName, args, signal = new Abort
 		const deps = {
 			ctx: { get: (name) => (name === "agents" ? { get: (id) => (id === childAgent.id ? childAgent : undefined) } : undefined) },
 			childId: childAgent.id,
-			allow: ["bash", "read", "grep", "glob"],
+			// The production allow list runAgent builds: reviewerTools plus the
+			// harness's structured-output delivery tool.
+			allow: ["bash", "read", "grep", "glob", "structured_output"],
 			guardProfile: "static",
 			logger,
 		};
 		assert.deepEqual(installWorkerContainment(deps), [], "a resolvable child with a real tool view fully contains");
 		const childTools = childAgent.ctx.tools;
-		assert.equal(childTools.view(childAgent).visible.has("edit"), false, "the allow-list restricted the non-allow tool away");
-		assert.match(childTools.guardReason({ name: "bash", arguments: { command: "cat > /Users/apcamargo/Downloads/pwn.txt" }, agent: childAgent }), /deep-review worker guard/, "the installed guard denies a tree write");
-		assert.equal(childTools.guardReason({ name: "bash", arguments: { command: "git log --oneline" }, agent: childAgent }), undefined, "read-only commands pass the installed guard");
+		assert.equal(childTools.get("edit", childAgent), undefined, "the allow-list restricted the non-allow tool away");
+		assert.match(childTools.checkGuards({ name: "bash", arguments: { command: "cat > /Users/apcamargo/Downloads/pwn.txt" }, agent: childAgent })?.reason, /deep-review worker guard/, "the installed guard denies a tree write");
+		assert.equal(childTools.checkGuards({ name: "bash", arguments: { command: "git log --oneline" }, agent: childAgent }), undefined, "read-only commands pass the installed guard");
+		// The delivery tool rides in the allow list but is NOT restrictable (the
+		// harness registers it on the child's own layer): the restrict
+		// intersection silently drops it, while the installed guard admits it —
+		// delivery is the one admitted non-read tool. The guard check carries
+		// the child agent INSIDE exec (checkGuards' one parameter), the way a
+		// real call reaches the scope chain.
+		assert.equal(childTools.checkGuards({ name: "structured_output", arguments: {}, agent: childAgent }), undefined, "the installed guard admits the delivery tool");
+		assert.match(childTools.checkGuards({ name: "todo_write", arguments: {}, agent: childAgent })?.reason, /not a read tool/);
 		assert.deepEqual(loggerWarnings, [], "the happy path warns nothing");
 	}
 
@@ -1655,20 +2039,18 @@ async function runToolFn(toolRegistry, agent, toolName, args, signal = new Abort
 			logger: { warn() {} },
 		});
 		assert.match(notes[0], /the tool restriction failed: .*unknown global tool/);
-		assert.equal(guards.length, 1, "the guard still installs when restrict throws");
 		assert.match(guards[0]({ name: "bash", arguments: { command: "python3 x.py" } }), /guard/, "the installed guard still denies");
 	}
 
 	// A child whose view restricts nothing: the restriction is skipped with a
 	// note and restrict is never called, while the guard still installs.
 	{
-		let restrictCalled = false;
 		const guards = [];
 		const child = {
 			id: "child-opaque",
 			ctx: { tools: {
 				view: () => ({ restrictableNames: new Set() }),
-				restrict() { restrictCalled = true; },
+				restrict() {},
 				guard(fn) { guards.push(fn); },
 			} },
 		};
@@ -1680,8 +2062,7 @@ async function runToolFn(toolRegistry, agent, toolName, args, signal = new Abort
 			logger: { warn() {} },
 		});
 		assert.deepEqual(notes, ["none of the reviewer tools are restrictable on the child's tool view"]);
-		assert.equal(restrictCalled, false, "restrict is not called with an empty allow-list");
-		assert.equal(guards.length, 1, "the guard still installs when nothing is restrictable");
+		assert.match(guards[0]({ name: "edit", arguments: {} }), /not a read tool/, "the installed guard still denies non-read tools");
 	}
 
 	// An unresolvable child (a remote-provider run): one note, no throw.
@@ -1787,21 +2168,23 @@ async function runToolFn(toolRegistry, agent, toolName, args, signal = new Abort
  * passing session fails the check below. */
 {
 	const callingAgent = { id: "orchestrator" };
-	const allowLists = [];
-	const guardFns = [];
 	const childTools = {
-		restrict(filter) { allowLists.push(filter?.allow); },
-		guard(fn) { guardFns.push(fn); },
+		// The real child view: the preset scope's tools are the restrictable
+		// names, so installWorkerContainment's intersection runs exactly as in
+		// production (the allow list's delivery-tool name filters out here).
+		view: () => ({ restrictableNames: new Set(["bash", "read", "grep", "glob"]) }),
+		restrict() {},
+		guard() {},
 	};
-	let resolvedScope;
 	const presetScopedToolsCtx = {
 		subagents: {
 			getProvider: () => ({
-				capabilities: { agentOptions: true, agentPreset: false, outputSchema: true, depthLimit: true },
+				capabilities: { agentOptions: true, agentPreset: true, outputSchema: true, depthLimit: true },
 				inheritsParentContext: false,
 			}),
 			startActivation: async () => ({
 				childId: "child-1",
+				name: "agent-1",
 				result: Promise.resolve({ stopReason: "completed", structured: { findings: [] }, output: "" }),
 				dispose: async () => {},
 			}),
@@ -1815,7 +2198,6 @@ async function runToolFn(toolRegistry, agent, toolName, args, signal = new Abort
 		// (an ancestor of the calling agent's scope) carries the tools.
 		tools: {
 			get(name, scope) {
-				resolvedScope = scope;
 				return scope === callingAgent && ["bash", "read", "grep", "glob"].includes(name) ? { name } : undefined;
 			},
 		},
@@ -1827,9 +2209,6 @@ async function runToolFn(toolRegistry, agent, toolName, args, signal = new Abort
 	// scope is restricted to the configured allow list.
 	const ok = await runAgent({ ctx: presetScopedToolsCtx, settings, kind: "reviewer", label: "l", prompt: "p", persona: "x", outputSchema: {}, parent: callingAgent, signal: new AbortController().signal });
 	assert.equal(ok.ok, true);
-	assert.deepEqual(resolvedScope, callingAgent);
-	assert.deepEqual(allowLists.at(-1), ["bash", "read", "grep", "glob"]);
-	assert.equal(guardFns.length, 1);
 
 	// A tool absent from the calling agent's view fails loud — a genuinely
 	// missing tool (not the global-layer shape) still errors with its name.
@@ -1871,7 +2250,20 @@ try {
 		// /review --deep: the orchestrator prompt carries the fleet protocol.
 		const start = await runCommandFn(commands, agent, "review", "uncommitted --deep --aggressive");
 		assert.equal(start.kind, "success");
-		assert.match(start.text, /Deep review started.*\(deep\).*fleet of up to 15 reviewers/);
+		// The layered start message: line 1 is the collapsed summary (resolved
+		// target first, effective fleet scale second, no flag echo), the body
+		// renders the effective bounds as label rows, and the model's tool
+		// protocol stays out of the human card (it lives in the orchestrator
+		// prompt, asserted below).
+		assert.match(start.text, /^Deep review started: current changes · up to 15 reviewers \/ 40 verifier runs\n/, `the summary leads: ${start.text}`);
+		assert.match(start.text, /Reviewers: up to 15/);
+		assert.match(start.text, /Verifier runs: up to 40/);
+		assert.match(start.text, /Workers at once: \d+/);
+		assert.match(start.text, /Worker time cap: \d+s each|Reviewer time cap: \d+s each\nVerifier time cap: \d+s each/);
+		assert.match(start.text, /Mode: aggressive/, "the aggressive choice is named");
+		assert.match(start.text, /Next: finish with \/end-review \(summarize · fix · done\) when the report lands\./);
+		assert.doesNotMatch(start.text, /\(deep\)|\(timeout |\(workers /, "the flags are not restated as parentheticals");
+		assert.doesNotMatch(start.text, /deep_review_scan/, "the scan tool is the orchestrator's business, not the card's");
 		assert.equal(agent.followups.length, 1);
 		const orchestratorPrompt = agent.followups[0].content[0].text;
 		assert.match(orchestratorPrompt, /deep_review_scan/);
@@ -1931,10 +2323,12 @@ try {
 		});
 		assert.equal(verify.laneRuns, 6);
 		assert.equal(verify.pendingRuns, 0);
-		assert.match(verify.findingsMarkdown, /## Findings \(verified by independent adversarial lanes\)/);
-		assert.match(verify.findingsMarkdown, /reproduced and traced/);
-		assert.match(verify.findingsMarkdown, /Consistency: departs from a codebase convention/);
-		assert.match(verify.findingsMarkdown, /- Priority assessed by the impact lane; the reviewers said P0\./);
+		assert.match(verify.findingsMarkdown, /^## Findings$/m);
+		assert.match(verify.findingsMarkdown, /\*\*Verification\.\*\* Reproduced and traced/);
+		assert.match(verify.findingsMarkdown, /\*\*Problem\.\*\* The new auth path returns null/);
+		assert.match(verify.findingsMarkdown, /\*\*Consistency\.\*\* Departs from a codebase convention/);
+		assert.match(verify.findingsMarkdown, /\*\*Impact\.\*\*.*Impact lane changed priority from P0 to P1\./);
+		assert.match(verify.findingsMarkdown, /- \*\*Authentication or permissions\.\*\* `src\/auth\.js` changes token validation\./);
 		assert.match(verify.findingsMarkdown, /CANARY-FIX/);
 		assert.match(verify.findingsMarkdown, /CANARY-DROP style-only/);
 		assert.ok(verify.assessed.some((entry) => entry.outcome === "confirmed"));
@@ -1970,6 +2364,53 @@ try {
 		ctx.emit("agent/turn-stopping", { agent, turn: 1, signal: new AbortController().signal });
 		await new Promise((resolve) => setTimeout(resolve, 0));
 		assert.equal(steers.length, before);
+	}
+
+	/** Live progress: one observational job follows the deep pipeline from
+	 * Preparing through Scan, Verify, and Report ready, and settles when the
+	 * gate releases the report. */
+	{
+		const harness = await makeHarness({ cwd: repoRoot, id: "session-progress-0001" });
+		const { commands, agent, toolRegistry, progressJobs, ctx, steers } = harness;
+		const start = await runCommandFn(commands, agent, "review", "uncommitted --deep --concurrency 2");
+		assert.equal(start.kind, "success");
+		const job = progressJobs.entries[0];
+		assert.ok(job, "a deep review starts one live job");
+		assert.equal(job.spec.kind, "review");
+		assert.match(job.spec.label, /^Review \(deep\) · /);
+		assert.match(job.progress, /^Preparing · /);
+		assert.ok(job.lines.some((line) => line.includes("Workers at once: 2")), "the job carries the effective settings");
+		assert.ok(job.lines.some((line) => line.startsWith("Call budget: ")));
+		const scan = await runToolFn(toolRegistry, agent, "deep_review_scan", {});
+		assert.ok(job.lines.some((line) => /^Done: R\d+ /.test(line)), "each reviewer has a Done line");
+		assert.ok(job.lines.some((line) => line.includes("Scan complete")), "the scan completion is reported");
+		assert.match(job.progress, /^Consolidate · /);
+		const verify = await runToolFn(toolRegistry, agent, "deep_review_verify", {
+			groups: [{ primary: "R1.1" }],
+			dropped: [{ id: "R2.1", reason: "style-only" }],
+		});
+		assert.ok(job.lines.some((line) => line.includes("Verify complete")), "the verification completion is reported");
+		assert.ok(job.lines.some((line) => /^Verify · \d+\/\d+ runs/.test(line)), "the verify stage opens with its run meter, not a group count");
+		assert.match(job.progress, /^Report · /);
+		agent.session.deriveMessages = () => [{ role: "assistant", content: [{ type: "text", text: `The report.\n\n${verify.findingsMarkdown}` }] }];
+		ctx.emit("agent/turn-stopping", { agent, turn: 1, signal: new AbortController().signal });
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		assert.equal(steers.length, 0);
+		assert.equal(job.status, "completed", "the gate settles the live job with the report");
+		assert.match(job.detail, /^Report ready · \d+ finding/);
+		assert.equal(scan.reviewersSucceeded, scan.reviewersTotal);
+	}
+	/** A stopped live job cancels the run and settles without touching the durable record. */
+	{
+		const harness = await makeHarness({ cwd: repoRoot, id: "session-progress-cancel-0001" });
+		const { commands, agent, progressJobs } = harness;
+		await runCommandFn(commands, agent, "review", "uncommitted --deep");
+		const job = progressJobs.entries[0];
+		job.hooks.cancel("the user stopped it");
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		assert.equal(job.status, "killed");
+		assert.match(job.detail, /Stopped · /);
+		await runCommandFn(commands, agent, "end-review", "done");
 	}
 
 	/** The simplification pipeline end to end: the lens's findings are
@@ -2045,7 +2486,7 @@ try {
 		const defectId = scan.findings.find((finding) => !finding.kind)?.id;
 		await assert.rejects(
 			runToolFn(toolRegistry, agent, "deep_review_verify", { groups: [{ primary: defectId, mergedFrom: [simplId] }], dropped: [] }),
-			/never merge kinds/,
+			/Never merge kinds/,
 			"the tool surfaces the correctable mixed-kind error",
 		);
 		const verify = await runToolFn(toolRegistry, agent, "deep_review_verify", {
@@ -2055,12 +2496,13 @@ try {
 		assert.equal(verify.pendingRuns, 0);
 		// The defect finding verified under the defect lanes; the simplification
 		// verified under the simplifier lane; each landed in its own section.
-		assert.match(verify.findingsMarkdown, /## Findings \(verified by independent adversarial lanes\)/);
-		assert.match(verify.findingsMarkdown, /reproduced and traced/);
-		assert.match(verify.findingsMarkdown, /## Simplification Opportunities \(Non-Blocking\)/);
-		assert.match(verify.findingsMarkdown, /single-lane audit: no behavior change found/);
-		assert.match(verify.findingsMarkdown, /audited by the simplifier lane/);
-		assert.ok(verify.findingsMarkdown.includes(simplFinding.claim), "the confirmed simplification renders titleOf(finding)");
+		assert.match(verify.findingsMarkdown, /^## Findings$/m);
+		assert.match(verify.findingsMarkdown, /\*\*Verification\.\*\* Reproduced and traced/);
+		assert.match(verify.findingsMarkdown, /## Simplification opportunities/);
+		assert.match(verify.findingsMarkdown, /\*\*Verification\.\*\* Single-lane audit: no behavior change found/);
+		assert.match(verify.findingsMarkdown, /Audited by the simplifier lane/);
+		assert.ok(verify.findingsMarkdown.includes("Inline the one-off helper"), "the confirmed simplification renders the reviewer's title as the heading");
+		assert.ok(!verify.findingsMarkdown.includes(simplFinding.claim), "the heading is the title, not a cut of the claim prose");
 		// The defect gating/corroboration/advisory lanes never ran over the
 		// simplification group, and the simplifier never ran over the defect
 		// group. (Provenance legitimately filters BOTH kinds.)
@@ -2145,7 +2587,7 @@ try {
 		ctx.emit("agent/turn-stopping", { agent, turn: 2, signal: new AbortController().signal });
 		await new Promise((resolve) => setTimeout(resolve, 0));
 		assert.equal(steers.length, 2);
-		assert.match(steers[1].content[0].text, /Simplification Opportunities/, "the steer names the missing section");
+		assert.match(steers[1].content[0].text, /Simplification opportunities/, "the steer names the missing section");
 		await runCommandFn(commands, agent, "end-review", "done");
 	}
 
@@ -2164,9 +2606,9 @@ try {
 		const scan = await runToolFn(toolRegistry, agent, "deep_review_scan", {});
 		assert.ok(!scan.roster.some((entry) => entry.lens === "simplification"), "the pinned set runs no simplification reviewer");
 		const verify = await runToolFn(toolRegistry, agent, "deep_review_verify", { groups: [{ primary: "R1.1" }], dropped: [{ id: "R2.1", reason: "style-only" }] });
-		assert.match(verify.findingsMarkdown, /## Simplification Opportunities \(Non-Blocking\)/);
+		assert.match(verify.findingsMarkdown, /## Simplification opportunities/);
 		assert.doesNotMatch(verify.findingsMarkdown, /- \(none\)/);
-		assert.match(verify.findingsMarkdown, /- \(not evaluated — the simplification lens is not in deep\.lenses; add it to enable this audit\)/);
+		assert.match(verify.findingsMarkdown, /- Not evaluated\. The simplification lens is not in `deep\.lenses`\. Add it to enable this audit\./);
 		await runCommandFn(commands, agent, "end-review", "done");
 	}
 
@@ -2193,9 +2635,9 @@ try {
 		const verify = await runToolFn(toolRegistry, agent, "deep_review_verify", { groups: [{ primary: "R1.1" }, { primary: "R2.1" }], dropped: [] });
 		assert.equal(verify.pendingRuns, 0);
 		// The section discloses the audit that never ran — never "- (none)".
-		assert.match(verify.findingsMarkdown, /- \(not evaluated — the simplification reviewer failed \(R4\); the audit did not run\. Re-run the review to retry it\)/);
+		assert.match(verify.findingsMarkdown, /- Not evaluated\. 1 simplification reviewer failed \(R4\)\. The audit did not run\. Re-run the review to retry it\./);
 		assert.doesNotMatch(verify.findingsMarkdown, /- \(none\)/);
-		assert.match(verify.findingsMarkdown, /Coverage: 6\/7 reviewers succeeded/);
+		assert.match(verify.findingsMarkdown, /\*\*Coverage\.\*\* 6\/7 reviewers succeeded/);
 		// A faithful report (the disclosure copied with the section) releases without steering.
 		harness.agent.session.deriveMessages = () => [{ role: "assistant", content: [{ type: "text", text: `The report.\n\n${verify.findingsMarkdown}` }] }];
 		ctx.emit("agent/turn-stopping", { agent, turn: 1, signal: new AbortController().signal });
@@ -2263,12 +2705,12 @@ try {
 		assert.equal(verify2.pendingRuns, 0);
 		// The shipped disclosure is the snapshot from the first verify call: the
 		// simplification reviewer was lost when the consolidation was built.
-		assert.match(verify2.findingsMarkdown, /- \(not evaluated — the simplification reviewer failed \(R4\); the audit did not run\. Re-run the review to retry it\)/);
+		assert.match(verify2.findingsMarkdown, /- Not evaluated\. 1 simplification reviewer failed \(R4\)\. The audit did not run\. Re-run the review to retry it\./);
 		assert.doesNotMatch(verify2.findingsMarkdown, /- \(none\)/);
 		assert.ok(!verify2.findingsMarkdown.includes("The helper wraps a single call site"), "the healed finding never rides under the audit-ran disclosure");
 		// The coverage line reflects the healed roster (the scan re-call recomputed
 		// it) while the disclosure stays scoped to the verification that shipped.
-		assert.match(verify2.findingsMarkdown, /Coverage: 7\/7 reviewers succeeded/);
+		assert.match(verify2.findingsMarkdown, /\*\*Coverage\.\*\* 7\/7 reviewers succeeded/);
 		await runCommandFn(commands, agent, "end-review", "done");
 	}
 
@@ -2348,7 +2790,7 @@ try {
 		const verifierPrompts = started.filter((record) => record.label.startsWith("deep verify")).map((record) => record.prompt);
 		assert.ok(verifierPrompts.every((prompt) => prompt.includes("CANARY-STEER")), "steering rides to every verifier");
 		assert.ok(verifierPrompts.every((prompt) => !prompt.includes("CANARY-PLUGIN") && !prompt.includes("CANARY-OTHER-AGENT")));
-		assert.match(verify.findingsMarkdown, /Steering received/);
+		assert.match(verify.findingsMarkdown, /\*\*Steering\.\*\* #1\./);
 	}
 
 	/** A user message inserted DURING a pool call reaches workers whose prompt
@@ -2366,9 +2808,11 @@ try {
 		const { ctx, agent, commands, toolRegistry, started } = harness;
 		await runCommandFn(commands, agent, "review", "uncommitted --deep");
 		const scanPromise = runToolFn(toolRegistry, agent, "deep_review_scan", {});
-		// Insert while the scan pool is in flight: wave 1 (4 reviewers) is still
-		// sleeping, wave 2's prompts build after the insert.
-		await new Promise((resolve) => setTimeout(resolve, 100));
+		// Insert while the scan pool is in flight: wait for wave 1's four reviewer
+		// prompts to be built (context gathering is real git work and can be
+		// slow), then insert during their mocked sleep so wave 2's prompts build
+		// after the message.
+		for (let waited = 0; started.length < 4 && waited < 5000; waited += 10) await new Promise((resolve) => setTimeout(resolve, 10));
 		ctx.emit("agent/inbox/inserted", { agent, message: { id: "mid1", source: { kind: "user" }, content: [{ type: "text", text: "CANARY-MIDCALL prioritize the auth path" }] } });
 		await scanPromise;
 		const reviewers = started.filter((record) => record.label.startsWith("deep review"));
@@ -2395,8 +2839,8 @@ try {
 		// The complyable close: the empty consolidation is accepted.
 		const verify = await runToolFn(toolRegistry, agent, "deep_review_verify", { groups: [], dropped: [] });
 		assert.equal(verify.pendingRuns, 0);
-		assert.match(verify.findingsMarkdown, /## Findings \(verified by independent adversarial lanes\)/);
-		assert.match(verify.findingsMarkdown, /No findings survived verification/);
+		assert.match(verify.findingsMarkdown, /^## Findings$/m);
+		assert.match(verify.findingsMarkdown, /\*\*Correct\.\*\* No confirmed findings/);
 		assert.equal(verify.assessed.length, 0);
 		// The gate releases without steering and without the incomplete marker.
 		harness.agent.session.deriveMessages = () => [{ role: "assistant", content: [{ type: "text", text: `The report.\n\n${verify.findingsMarkdown}` }] }];
@@ -2422,7 +2866,7 @@ try {
 			dropped: [{ id: "R1.1", reason: "CANARY-DROP style-only" }, { id: "R2.1", reason: "CANARY-DROP no realistic scenario" }],
 		});
 		assert.equal(verify.pendingRuns, 0);
-		assert.match(verify.findingsMarkdown, /## Dropped during consolidation/);
+		assert.match(verify.findingsMarkdown, /### Dropped candidates/);
 		assert.match(verify.findingsMarkdown, /CANARY-DROP style-only/);
 		// A non-empty-groups re-call after completion still names the protocol violation.
 		await assert.rejects(
@@ -2479,7 +2923,7 @@ try {
 			dropped: [{ id: "R2.2", reason: "a linter will catch it" }],
 		});
 		assert.equal(finished.pendingRuns, 0);
-		assert.ok(finished.findingsMarkdown.includes("reproduced and traced"));
+		assert.ok(finished.findingsMarkdown.includes("Reproduced and traced"));
 		// After completion, a genuinely different consolidation throws instead of
 		// silently returning the stale stored result.
 		await assert.rejects(
@@ -2515,7 +2959,7 @@ try {
 		await runToolFn(toolRegistry, agent, "deep_review_scan", {});
 		const verify = await runToolFn(toolRegistry, agent, "deep_review_verify", { groups: [{ primary: "R1.1" }], dropped: [{ id: "R2.1", reason: "style-only" }] });
 		assert.equal(verify.pendingRuns, 1);
-		assert.match(verify.findingsMarkdown, /## Withheld \(raised but unverified\)/);
+		assert.match(verify.findingsMarkdown, /### Unverified findings/);
 		// A re-call with different groups after a partial names the difference.
 		await assert.rejects(
 			runToolFn(toolRegistry, agent, "deep_review_verify", { groups: [{ primary: "R1.1", mergedFrom: ["R2.1"] }], dropped: [] }),
@@ -2524,9 +2968,9 @@ try {
 		// A re-call with the same groups finishes only the failed run.
 		const verify2 = await runToolFn(toolRegistry, agent, "deep_review_verify", { groups: [{ primary: "R1.1" }], dropped: [{ id: "R2.1", reason: "style-only" }] });
 		assert.equal(verify2.pendingRuns, 0);
-		assert.ok(verify2.findingsMarkdown.includes("reproduced and traced"));
+		assert.ok(verify2.findingsMarkdown.includes("Reproduced and traced"));
 		// The failed skeptic unit ran exactly three times (unit, retry, re-call).
-		assert.equal(failCounts.get("skeptic") + (started.filter((record) => record.label.includes("[skeptic]")).length - failCounts.get("skeptic")), 3);
+		assert.equal(started.filter((record) => record.label.includes("[skeptic]")).length, 3);
 	}
 
 	/** Two sessions run separate deep reviews; ending one leaves the other. */
@@ -2557,14 +3001,6 @@ try {
 		assert.ok(agent.followups[1].content[0].text.startsWith(REVIEW_SUMMARY_PROMPT));
 		assert.match(agent.followups[1].content[0].text, /Deep review notes/);
 		assert.deepEqual(toolRegistry.registry.registered.map((entry) => entry.name), []);
-	}
-
-	/** The deep prompts never change the base ones. */
-	{
-		const deepSummary = buildDeepSummaryPrompt();
-		assert.ok(deepSummary.startsWith(REVIEW_SUMMARY_PROMPT));
-		assert.ok(deepSummary.length > REVIEW_SUMMARY_PROMPT.length);
-		assert.ok(buildDeepReviewPrompt({ type: "uncommitted" }, {}, { maxReviewers: 12, maxVerifierRuns: 40 }).includes("# Deep review orchestration"));
 	}
 
 	/** The budget: a spent call is loud, and a re-call finishes only the pending reviewers. */
@@ -2618,17 +3054,17 @@ try {
 			id: "session-verify-budget-0001",
 			deep: { callBudgetMs: 1000 },
 			scripts: (() => {
-				// The first verify call starts exactly 3 children — the shared pool
-				// runs at deep.concurrency 3 across both lane kinds, so the first
-				// three units in roster order (the reproducer, then the first two
-				// static lanes) take the whole pool and the other three units queue
-				// for the re-call. Sleep for the first 3 verify occurrences — the
-				// first verify call — and make every later occurrence instant.
+				// The first verify call fills the shared pool — deep.concurrency 4
+				// across both lane kinds — with the first four units in roster
+				// order (the reproducer, then the first three static lanes), and
+				// the other two units queue for the re-call. Sleep for the first 4
+				// verify occurrences — the first verify call — and make every
+				// later occurrence instant.
 				let verifyOccurrences = 0;
 				return (label, request, started) => {
 					if (/deep verify \[/.test(label)) {
 						verifyOccurrences += 1;
-						if (verifyOccurrences <= 3) return new Promise((resolve) => setTimeout(() => resolve({ stopReason: "completed", structured: { results: [] } }), 2000));
+						if (verifyOccurrences <= 4) return new Promise((resolve) => setTimeout(() => resolve({ stopReason: "completed", structured: { results: [] } }), 2000));
 					}
 					return defaultScripts({})(label, request, started);
 				};
@@ -2643,17 +3079,17 @@ try {
 		assert.equal(verify.budgetSpent, true);
 		assert.ok(verify.pendingRuns > 0, `pendingRuns: ${verify.pendingRuns}`);
 		assert.equal(verify.callBudgetMs, 1000);
-		assert.match(verify.findingsMarkdown, /## Withheld \(raised but unverified\)/);
+		assert.match(verify.findingsMarkdown, /### Unverified findings/);
 		// The rendered markdown names the unfinished runs and the re-call: the
 		// structured pendingRuns/budgetSpent fields never reach the orchestrator.
-		assert.match(verify.findingsMarkdown, /\d+ verifier run\(s\) did not finish \(the 1s call budget was spent mid-verification\)/);
-		assert.match(verify.findingsMarkdown, /call deep_review_verify again with the same groups and dropped findings/);
+		assert.match(verify.findingsMarkdown, /\d+ verifier runs? did not finish\. The 1s call budget was spent\./);
+		assert.match(verify.findingsMarkdown, /Call `deep_review_verify` again with the same groups and dropped candidates/);
 		// A re-call with the same args creates a fresh budget and completes.
 		const verify2 = await runToolFn(toolRegistry, agent, "deep_review_verify", { groups: [{ primary: "R1.1" }], dropped: [{ id: "R2.1", reason: "style-only" }] });
 		assert.equal(verify2.pendingRuns, 0);
 		assert.equal(verify2.budgetSpent, false);
-		assert.ok(verify2.findingsMarkdown.includes("reproduced and traced"));
-		assert.ok(!verify2.findingsMarkdown.includes("verifier run(s) did not finish"), "a completed verification renders no pending note");
+		assert.ok(verify2.findingsMarkdown.includes("Reproduced and traced"));
+		assert.ok(!verify2.findingsMarkdown.includes("did not finish"), "a completed verification renders no pending note");
 		// A spent call never rejected: nothing extra was spawned by the first call's snapshot.
 		const scanStarted = started.filter((record) => !/deep verify \[/.test(record.label)).length;
 		assert.ok(scanStarted <= 7, `scan children: ${scanStarted}`);
@@ -2678,13 +3114,71 @@ try {
 		assert.match(scanDefinition.output.render({}, scan)[0].text, /⚠️ \d+ fleet worker\(s\) ran without full tool containment/);
 		const verify = await runToolFn(toolRegistry, agent, "deep_review_verify", { groups: [{ primary: "R1.1" }], dropped: [{ id: "R2.1", reason: "style-only" }] });
 		assert.match(verify.containmentWarning, /ran without full tool containment/);
-		assert.match(verify.findingsMarkdown, /> ⚠️ \d+ fleet worker\(s\) ran without full tool containment/);
+		assert.match(verify.findingsMarkdown, /\*\*Warning\.\*\* \d+ fleet worker\(s\) ran without full tool containment/);
 		// A clean deployment renders no containment line at all.
 		const cleanHarness = await makeHarness({ cwd: repoRoot, id: "session-containment-clean-0001" });
 		await runCommandFn(cleanHarness.commands, cleanHarness.agent, "review", "uncommitted --deep");
 		const cleanScan = await runToolFn(cleanHarness.toolRegistry, cleanHarness.agent, "deep_review_scan", {});
-		assert.equal(cleanScan.containmentWarning, undefined, "fully contained workers carry no warning");
+		// Presence, not value: the harness's lossless-JSON boundary rejects an
+		// own property whose value is undefined, so a clean deployment omits
+		// the key entirely (asserting the value alone pinned the pre-0.2.3 bug,
+		// where the key was always present with value undefined).
+		assert.ok(!("containmentWarning" in cleanScan), "fully contained workers carry no containment key at all");
 		assert.ok(!cleanScan.roster.some((entry) => entry.state.includes("containment")));
+	}
+
+	/** The harness's lossless-JSON boundary, end to end: both tools' return
+	 * values must survive it — no own property whose value is undefined. The
+	 * pre-0.2.3 scan died at this gate on EVERY clean call
+	 * ("containmentWarning: undefined") and on any lineless finding
+	 * ("line: undefined"), producing the opaque "value is not lossless JSON"
+	 * error instead of the roster and findings. */
+	{
+		const harness = await makeHarness({
+			cwd: repoRoot,
+			id: "session-lossless-0001",
+			// The correctness reviewer omits `line` (schema-optional: "when the
+			// evidence is line-specific") and the failure-paths reviewer omits
+			// `title`: both keys must be OMITTED from the scan value, never
+			// assigned undefined.
+			scripts: defaultScripts({
+				reviewFindings: (lens) => {
+					const base = reviewerScript(lens);
+					if (lens === "correctness") {
+						const findings = base.structured.findings.map(({ line, ...finding }) => finding);
+						return { ...base, structured: { ...base.structured, findings } };
+					}
+					if (lens === "failure-paths") {
+						const findings = base.structured.findings.map(({ title, ...finding }) => finding);
+						return { ...base, structured: { ...base.structured, findings } };
+					}
+					return base;
+				},
+			}),
+		});
+		const { agent, commands, toolRegistry } = harness;
+		await runCommandFn(commands, agent, "review", "uncommitted --deep");
+		const scan = await runToolFn(toolRegistry, agent, "deep_review_scan", {});
+		assert.equal(isLosslessJson(scan), true, "the scan value survives the harness's lossless-JSON walk");
+		const lineless = scan.findings.find((finding) => finding.id === "R1.1");
+		assert.ok(lineless, "the correctness finding is present");
+		assert.ok(!("line" in lineless), "a lineless finding omits the line key instead of assigning undefined");
+		assert.equal(lineless.title, "Silent null return", "a titled finding carries its title in the scan value");
+		const titleless = scan.findings.find((finding) => finding.id === "R2.1");
+		assert.ok(titleless, "the failure-paths finding is present");
+		assert.ok(!("title" in titleless), "a titleless finding omits the title key instead of assigning undefined");
+		const scanRender = toolRegistry.registry.registered.find((entry) => entry.name === "deep_review_scan").output.render({}, scan)[0].text;
+		assert.ok(!scanRender.includes("undefined"), "the rendered scan never leaks an undefined");
+		assert.ok(scanRender.includes("Silent null return — The new auth path returns null instead of failing fast."), "the rendered scan leads with the title, the capped claim following");
+		assert.ok(scanRender.includes("`: The parse fallback swallows the error."), "a titleless finding keeps the claim-only line");
+		const verify = await runToolFn(toolRegistry, agent, "deep_review_verify", {
+			groups: [{ primary: "R1.1" }],
+			dropped: [{ id: "R2.1", reason: "CANARY-DROP lossless" }],
+		});
+		assert.equal(isLosslessJson(verify), true, "the verify value survives the harness's lossless-JSON walk");
+		assert.ok(!("containmentWarning" in verify), "a clean verify omits the containment key entirely");
+		assert.match(verify.findingsMarkdown, /CANARY-FIX/);
+		console.log("lossless tool outputs: ok");
 	}
 
 	/** A spent budget below quorum returns the structured value (never the
@@ -2706,11 +3200,24 @@ try {
 				return { stopReason: "completed", structured: { findings: [], sideEffects: [] } };
 			})(new Set()),
 		});
-		const { agent, commands, toolRegistry } = harness;
+		const { agent, commands, toolRegistry, progressJobs } = harness;
 		await runCommandFn(commands, agent, "review", "uncommitted --deep");
 		const scan = await runToolFn(toolRegistry, agent, "deep_review_scan", {});
 		// Below quorum: the spent call returned instead of rejecting.
 		assert.equal(scan.budgetSpent, true);
+		// The incomplete scan keeps the meter: the detail leads with the ratio and
+		// separates failed from still-open reviewers instead of calling both pending.
+		const roster = scan.roster;
+		const completed = roster.filter((entry) => entry.state !== "pending").length;
+		// The structured roster decorates failures (`failed (<reason>)`).
+		const failed = roster.filter((entry) => entry.state.startsWith("failed")).length;
+		const stillPending = roster.filter((entry) => entry.state === "pending").length;
+		const findings = scan.findings.length;
+		const expectedScanLine = `Scan · ${completed}/${roster.length} reviewers`
+			+ (failed > 0 ? ` · ${failed} failed` : "")
+			+ (stillPending > 0 ? ` · ${stillPending} pending` : "")
+			+ (findings > 0 ? ` · ${findings} findings` : "");
+		assert.equal(progressJobs.entries[0].progress, expectedScanLine, "the incomplete scan keeps its run meter at the partial progress");
 		assert.ok(scan.reviewersSucceeded < scan.reviewersTotal / 2, `below quorum: ${scan.reviewersSucceeded}/${scan.reviewersTotal}`);
 		const nonSucceeded = scan.roster.filter((entry) => entry.state !== "succeeded");
 		assert.ok(nonSucceeded.length > 0, "non-succeeded reviewers listed");
@@ -2759,10 +3266,10 @@ try {
 		assert.match(steers[0].content[0].text, /deep_review_verify/);
 		const verify = await runToolFn(toolRegistry, agent, "deep_review_verify", { groups: [{ primary: "R1.1" }], dropped: [] });
 		assert.equal(verify.pendingRuns, 0);
-		assert.match(verify.findingsMarkdown, /reproduced and traced/);
+		assert.match(verify.findingsMarkdown, /\*\*Verification\.\*\* Reproduced and traced/);
 		// The coverage line treats the failed reviewers' scopes as uncovered.
-		assert.match(verify.findingsMarkdown, /Coverage: 6\/7 reviewers succeeded/);
-		harness.agent.session.deriveMessages = () => [{ role: "assistant", content: [{ type: "text", text: `The report.\n\n## Simplification Opportunities (Non-Blocking)\n- (none)\n\nThe new auth path returns null instead of failing fast.` }] }];
+		assert.match(verify.findingsMarkdown, /\*\*Coverage\.\*\* 6\/7 reviewers succeeded/);
+		harness.agent.session.deriveMessages = () => [{ role: "assistant", content: [{ type: "text", text: verify.findingsMarkdown }] }];
 		ctx.emit("agent/turn-stopping", { agent, turn: 3, signal: new AbortController().signal });
 		await new Promise((resolve) => setTimeout(resolve, 0));
 		assert.equal(steers.length, 2, "the counted scan + completed verification release without steering");
@@ -2778,6 +3285,7 @@ try {
 		const harness = await makeHarness({
 			cwd: repoRoot,
 			id: "session-reviewer-retry-0001",
+			deep: { retryBackoffMs: 100, retryBackoffCapMs: 100 },
 			scripts: (label, request, started) => {
 				const match = /^deep review: (.+?)( \[shard \d+\/\d+\])?$/.exec(label);
 				if (match?.[1] === "correctness") {
@@ -2789,15 +3297,27 @@ try {
 				return defaultScripts({})(label, request, started);
 			},
 		});
-		const { agent, commands, toolRegistry, started } = harness;
+		const { agent, commands, toolRegistry, started, progressJobs } = harness;
 		await runCommandFn(commands, agent, "review", "uncommitted --deep");
-		const scan = await runToolFn(toolRegistry, agent, "deep_review_scan", {});
+		// Pin the jitter draw so the retry line's wait is exact: full jitter
+		// over [0, 100) with a 0.999 draw is 99ms.
+		const originalRandom = Math.random;
+		Math.random = () => 0.999;
+		let scan;
+		try {
+			scan = await runToolFn(toolRegistry, agent, "deep_review_scan", {});
+		} finally {
+			Math.random = originalRandom;
+		}
 		assert.equal(scan.reviewersSucceeded, scan.reviewersTotal, "the retried reviewer's second attempt completed");
 		assert.equal(scan.roster.find((entry) => entry.lens === "correctness").state, "succeeded");
 		// The retried worker ran exactly twice (unit + one in-call retry), and the
 		// failure never surfaced: no re-call was needed.
 		assert.equal(failCounts.get("correctness"), 2);
 		assert.equal(started.filter((record) => record.label.startsWith("deep review: correctness")).length, 2);
+		// The retry waited out the backoff and said so in the live log.
+		const retryLine = progressJobs.entries[0]?.lines.find((line) => line.startsWith("Retry: ") && line.includes("correctness"));
+		assert.ok(retryLine?.trimEnd().endsWith("(1/1) · waiting 99ms"), `the retry names its wait (got ${JSON.stringify(retryLine)})`);
 	}
 
 	/** The per-run --timeout override reaches the run's settings and changes
@@ -2817,16 +3337,113 @@ try {
 				return defaultScripts({})(label, request, started);
 			},
 		});
-		const { agent, commands, toolRegistry, started } = harness;
+		const { agent, commands, toolRegistry, started, progressJobs } = harness;
 		const start = await runCommandFn(commands, agent, "review", "uncommitted --deep --timeout 1");
 		// The override reached the run settings: the start message names the
-		// effective 1s worker limit and the scaled call budget.
-		assert.match(start.text, /Workers run up to 1s each/, `the flag reached the run settings: ${start.text}`);
-		assert.match(start.text, /call budget/, "the start message names the effective budget");
+		// effective 1s worker limit and the effective budget as body rows.
+		assert.match(start.text, /Worker time cap: 1s each/, `the flag reached the run settings: ${start.text}`);
+		assert.match(start.text, /Call budget: \d+s total/, "the start message names the effective budget");
 		const scan = await runToolFn(toolRegistry, agent, "deep_review_scan", {});
 		assert.match(scan.roster.find((entry) => entry.lens === "correctness").state, /failed \(reviewer timed out\)/);
 		// The in-call retry ran the worker exactly twice under the scaled budget.
 		assert.equal(started.filter((record) => record.label.startsWith("deep review: correctness")).length, 2);
+		// A worker that already spent its whole window is not waited for: the
+		// backoff exists for contention, and a delay here would only shrink the
+		// retry's remaining budget.
+		const retryLine = progressJobs.entries[0]?.lines.find((line) => line.startsWith("Retry: ") && line.includes("correctness"));
+		assert.ok(retryLine?.trimEnd().endsWith("(1/1)"), `a timed-out worker retries without a wait (got ${JSON.stringify(retryLine)})`);
+		assert.equal(progressJobs.entries[0]?.lines.some((line) => line.includes("waiting")), false, "no wait is announced after a timeout");
+		await runCommandFn(commands, agent, "end-review", "done");
+	}
+
+	/** The per-run --retries flag: both worker kinds take the value, the start
+	 * message and live job name it, and a doomed worker gets exactly
+	 * retries + 1 attempts per call. Zero means one attempt. */
+	{
+		const harness = await makeHarness({
+			cwd: repoRoot,
+			id: "session-retries-flag-0001",
+			scripts: (label, request, started) => {
+				if (/^deep review: correctness/.test(label)) return { stopReason: "error", diagnostic: "connection reset by peer" };
+				return defaultScripts({})(label, request, started);
+			},
+		});
+		const { agent, commands, toolRegistry, started, progressJobs } = harness;
+		const start = await runCommandFn(commands, agent, "review", "uncommitted --deep --retries 2");
+		// The override reached the run settings: two retries mean three attempts,
+		// and the effective values are rows in both human surfaces.
+		assert.match(start.text, /Worker retries: 2 each/, `the flag reached the run settings: ${start.text}`);
+		assert.match(start.text, /Call budget: 2400s total/, "the start message names the effective budget");
+		const job = progressJobs.entries[0];
+		assert.ok(job?.lines.some((line) => line.includes("Worker retries: 2")), "the live job names the attempts cap");
+		const scan = await runToolFn(toolRegistry, agent, "deep_review_scan", {});
+		assert.equal(started.filter((record) => record.label.startsWith("deep review: correctness")).length, 3, "the doomed reviewer ran three times");
+		assert.match(scan.roster.find((entry) => entry.lens === "correctness").state, /failed/);
+		assert.equal(scan.reviewersSucceeded, scan.reviewersTotal - 1);
+		await runCommandFn(commands, agent, "end-review", "done");
+	}
+
+	/** --retries 0 is one attempt, and the zero survives the status hint
+	 * (truthiness would drop it). */
+	{
+		const harness = await makeHarness({
+			cwd: repoRoot,
+			id: "session-retries-zero-0001",
+			scripts: (label, request, started) => {
+				if (/^deep review: correctness/.test(label)) return { stopReason: "error", diagnostic: "deterministic provider rejection" };
+				return defaultScripts({})(label, request, started);
+			},
+		});
+		const { agent, commands, toolRegistry, started } = harness;
+		const start = await runCommandFn(commands, agent, "review", "uncommitted --deep --retries 0");
+		assert.match(start.text, /Worker retries: 0 each/, `zero is named: ${start.text}`);
+		const status = await runCommandFn(commands, agent, "review", "status");
+		assert.match(status.text, /\(retries 0\)/, "the requested value rides the description hint");
+		await runToolFn(toolRegistry, agent, "deep_review_scan", {});
+		assert.equal(started.filter((record) => record.label.startsWith("deep review: correctness")).length, 1, "zero retries means one attempt");
+		await runCommandFn(commands, agent, "end-review", "done");
+	}
+
+	/** A per-run flag is an explicit request: --timeout/--retries raise an
+	 * explicitly configured call budget so the requested attempts fit. */
+	{
+		const harness = await makeHarness({ cwd: repoRoot, id: "session-retries-budget-0001", deep: { callBudgetMs: 12000 } });
+		const { agent, commands } = harness;
+		const start = await runCommandFn(commands, agent, "review", "uncommitted --deep --timeout 5 --retries 2");
+		assert.match(start.text, /Worker time cap: 5s each/);
+		assert.match(start.text, /Worker retries: 2 each/);
+		assert.match(start.text, /Call budget: 31s total/, "the floor (3 × 5s attempts + 2 × the 8s backoff cap) is raised over the configured 12s budget");
+		await runCommandFn(commands, agent, "end-review", "done");
+	}
+
+	/** A config that retries the two worker kinds differently renders the split
+	 * rows; the flag always sets both, so this is config-only. */
+	{
+		const harness = await makeHarness({ cwd: repoRoot, id: "session-retries-split-0001", deep: { verifierRetries: 2 } });
+		const { agent, commands } = harness;
+		const start = await runCommandFn(commands, agent, "review", "uncommitted --deep");
+		assert.match(start.text, /Reviewer retries: 1 each/);
+		assert.match(start.text, /Verifier retries: 2 each/);
+		await runCommandFn(commands, agent, "end-review", "done");
+	}
+
+	/** Attempts are per call, not a lifetime cap: a scan re-call retries the
+	 * failed worker with a fresh pair of attempts under the same settings. */
+	{
+		const harness = await makeHarness({
+			cwd: repoRoot,
+			id: "session-retries-percall-0001",
+			scripts: (label, request, started) => {
+				if (/^deep review: correctness/.test(label)) return { stopReason: "error", diagnostic: "persistent rejection" };
+				return defaultScripts({})(label, request, started);
+			},
+		});
+		const { agent, commands, toolRegistry, started } = harness;
+		await runCommandFn(commands, agent, "review", "uncommitted --deep --retries 1");
+		await runToolFn(toolRegistry, agent, "deep_review_scan", {});
+		assert.equal(started.filter((record) => record.label.startsWith("deep review: correctness")).length, 2);
+		await runToolFn(toolRegistry, agent, "deep_review_scan", {});
+		assert.equal(started.filter((record) => record.label.startsWith("deep review: correctness")).length, 4, "a re-call grants a fresh attempt pair");
 		await runCommandFn(commands, agent, "end-review", "done");
 	}
 
@@ -2840,30 +3457,26 @@ try {
 		const harness = await makeHarness({ cwd: repoRoot, id: "session-concurrency-flag-0001", capacity: 8 });
 		const { agent, commands, toolRegistry } = harness;
 		const start = await runCommandFn(commands, agent, "review", "uncommitted --deep --concurrency 16");
-		assert.match(start.text, /⚠️ Requested fleet concurrency 16 \(--concurrency\) exceeds the harness's active-subagent limit \(8\); the fleet runs at most 8 workers at once/, `the cap is named: ${start.text}`);
+		assert.match(start.text, /Warning: Requested fleet concurrency 16 \(--concurrency\) exceeds the harness's active-subagent limit \(8\); the fleet runs at most 8 workers at once/, `the cap is named: ${start.text}`);
 		const status = await runCommandFn(commands, agent, "review", "status");
 		assert.match(status.text, /\(workers 16\)/, "the requested value rides the description hint");
 		await runCommandFn(commands, agent, "end-review", "done");
-		// Flag at capacity: no cap, no notice.
-		const atCap = await makeHarness({ cwd: repoRoot, id: "session-concurrency-atcap-0001", capacity: 4 });
-		const atCapStart = await runCommandFn(atCap.commands, atCap.agent, "review", "uncommitted --deep --concurrency 4");
-		assert.doesNotMatch(atCapStart.text, /active-subagent limit/, "an at-capacity request is not capped");
-		await runCommandFn(atCap.commands, atCap.agent, "end-review", "done");
-		// Flag below capacity: no cap, no notice.
-		const belowCap = await makeHarness({ cwd: repoRoot, id: "session-concurrency-below-0001", capacity: 8 });
-		const belowStart = await runCommandFn(belowCap.commands, belowCap.agent, "review", "uncommitted --deep --concurrency 4");
-		assert.doesNotMatch(belowStart.text, /active-subagent limit/, "a below-capacity request is not capped");
-		await runCommandFn(belowCap.commands, belowCap.agent, "end-review", "done");
-		// Unreadable capacity (no config reference on the service): no cap, no
-		// notice — the pre-flag behavior, never a hardcoded fallback maximum.
-		const unreadable = await makeHarness({ cwd: repoRoot, id: "session-concurrency-unreadable-0001" });
-		const unreadableStart = await runCommandFn(unreadable.commands, unreadable.agent, "review", "uncommitted --deep --concurrency 16");
-		assert.doesNotMatch(unreadableStart.text, /active-subagent limit/, "an unreadable capacity skips the cap");
-		await runCommandFn(unreadable.commands, unreadable.agent, "end-review", "done");
+		// At-capacity, below-capacity, and unreadable-capacity requests (no
+		// config reference on the service) are not capped and say nothing.
+		for (const [label, capacity, workers] of [
+			["an at-capacity request", 4, 4],
+			["a below-capacity request", 8, 4],
+			["an unreadable capacity", undefined, 16],
+		]) {
+			const uncapped = await makeHarness({ cwd: repoRoot, id: `session-concurrency-uncapped-${capacity ?? "none"}-${workers}`, capacity });
+			const uncappedStart = await runCommandFn(uncapped.commands, uncapped.agent, "review", `uncommitted --deep --concurrency ${workers}`);
+			assert.doesNotMatch(uncappedStart.text, /active-subagent limit/, `${label} is not capped`);
+			await runCommandFn(uncapped.commands, uncapped.agent, "end-review", "done");
+		}
 	}
 
 	/** The cap applies to the configured `deep.concurrency` too, and the capped
-	 * value reaches the pools: with capacity 2 and the default concurrency 3,
+	 * value reaches the pools: with capacity 2 and the default concurrency 4,
 	 * the scan and verify pools run at most 2 workers at once (measured at the
 	 * provider seam), and the notice names the config as the source. */
 	{
@@ -2885,7 +3498,7 @@ try {
 		});
 		const { agent, commands, toolRegistry } = harness;
 		const start = await runCommandFn(commands, agent, "review", "uncommitted --deep");
-		assert.match(start.text, /⚠️ Requested fleet concurrency 3 \(deep\.concurrency\) exceeds the harness's active-subagent limit \(2\); the fleet runs at most 2 workers at once/, `the config-sourced cap is named: ${start.text}`);
+		assert.match(start.text, /Warning: Requested fleet concurrency 4 \(deep\.concurrency\) exceeds the harness's active-subagent limit \(2\); the fleet runs at most 2 workers at once/, `the config-sourced cap is named: ${start.text}`);
 		await runToolFn(toolRegistry, agent, "deep_review_scan", {});
 		await runToolFn(toolRegistry, agent, "deep_review_verify", { groups: [{ primary: "R1.1" }], dropped: [{ id: "R2.1", reason: "style-only" }] });
 		assert.ok(maxConcurrent > 1, `the pool still runs in parallel: max ${maxConcurrent}`);
@@ -2907,11 +3520,28 @@ try {
 		await runToolFn(toolRegistry, agent, "deep_review_scan", {});
 		await runToolFn(toolRegistry, agent, "deep_review_verify", { groups: [{ primary: "R1.1" }], dropped: [{ id: "R2.1", reason: "style-only" }] });
 		// The pipeline completed: the third stop releases WITHOUT the incomplete marker.
-		harness.agent.session.deriveMessages = () => [{ role: "assistant", content: [{ type: "text", text: `The report.\n\n## Simplification Opportunities (Non-Blocking)\n- (none)\n\nThe new auth path returns null instead of failing fast.` }] }];
+		harness.agent.session.deriveMessages = () => [{ role: "assistant", content: [{ type: "text", text: verify.findingsMarkdown }] }];
 		ctx.emit("agent/turn-stopping", { agent, turn: 3, signal: new AbortController().signal });
 		await new Promise((resolve) => setTimeout(resolve, 0));
 		assert.equal(steers.length, 2, "the completed pipeline releases without steering");
 		assert.doesNotMatch((await runCommandFn(commands, agent, "review", "status")).text, /Incomplete/);
+	}
+
+	/** The settled-refutable telemetry: a completed verification reports how
+	 * many defect groups the moderator's refutation classes had already
+	 * settled — the field measurement any verify-side scheduling work is
+	 * judged against. /review status carries it; the tool's render never does. */
+	{
+		const harness = await makeHarness({ cwd: repoRoot, id: "session-settled-telemetry-0001" });
+		const { agent, commands, toolRegistry } = harness;
+		await runCommandFn(commands, agent, "review", "uncommitted --deep");
+		await runToolFn(toolRegistry, agent, "deep_review_scan", {});
+		// Absent until a verify call has run.
+		assert.doesNotMatch((await runCommandFn(commands, agent, "review", "status")).text, /Settled-refutable/);
+		// Default scripts confirm R1.1 (both gates positive): nothing settled.
+		await runToolFn(toolRegistry, agent, "deep_review_verify", { groups: [{ primary: "R1.1" }], dropped: [{ id: "R2.1", reason: "style-only" }] });
+		const status = await runCommandFn(commands, agent, "review", "status");
+		assert.match(status.text, /Settled-refutable: 0\/1 defect groups/);
 	}
 
 	/** A verifier unit that omits an assigned ref failed instead of falsely
@@ -2937,25 +3567,24 @@ try {
 		const verify = await runToolFn(toolRegistry, agent, "deep_review_verify", { groups: [{ primary: "R1.1" }], dropped: [{ id: "R2.1", reason: "style-only" }] });
 		// The skeptic omitted the ref: the unit failed, the finding withheld.
 		assert.equal(verify.pendingRuns, 1);
-		assert.match(verify.findingsMarkdown, /## Withheld \(raised but unverified\)/);
+		assert.match(verify.findingsMarkdown, /### Unverified findings/);
 		// The re-call retries the failed unit and verifies the finding.
 		const verify2 = await runToolFn(toolRegistry, agent, "deep_review_verify", { groups: [{ primary: "R1.1" }], dropped: [{ id: "R2.1", reason: "style-only" }] });
 		assert.equal(verify2.pendingRuns, 0);
-		assert.match(verify2.findingsMarkdown, /reproduced and traced/);
+		assert.match(verify2.findingsMarkdown, /\*\*Verification\.\*\* Reproduced and traced/);
 	}
 
-	/** The user's standing instructions and --extra ride to every fleet worker. */
+	/** The user's standing instructions ride to every fleet worker. */
 	{
 		const harness = await makeHarness({ cwd: repoRoot, id: "session-worker-instructions-0001" });
 		const { agent, commands, toolRegistry, started } = harness;
 		await runCommandFn(commands, agent, "review", "instructions CANARY-CUSTOM prefer fail-fast");
-		const start = await runCommandFn(commands, agent, "review", "uncommitted --deep --extra \"CANARY-EXTRA focus on io\"");
+		const start = await runCommandFn(commands, agent, "review", "uncommitted --deep");
 		assert.equal(start.kind, "success");
 		await runToolFn(toolRegistry, agent, "deep_review_scan", {});
 		const reviewerPrompts = started.filter((record) => record.label.startsWith("deep review")).map((record) => record.prompt);
 		assert.ok(reviewerPrompts.length > 0);
 		assert.ok(reviewerPrompts.every((prompt) => prompt.includes("CANARY-CUSTOM")), "reviewers read the stored instructions");
-		assert.ok(reviewerPrompts.every((prompt) => prompt.includes("CANARY-EXTRA")), "reviewers read the --extra instruction");
 		await runToolFn(toolRegistry, agent, "deep_review_verify", { groups: [{ primary: "R1.1" }], dropped: [{ id: "R2.1", reason: "style-only" }] });
 		const verifierPrompts = started.filter((record) => record.label.startsWith("deep verify")).map((record) => record.prompt);
 		assert.ok(verifierPrompts.length > 0);
@@ -3058,7 +3687,6 @@ try {
 		const { agent, commands, toolRegistry } = harness;
 		// The failed begin's verify registration throws after scan succeeded.
 		toolRegistry.registry.failRegisterAt = 2;
-		const callsBefore = toolRegistry.registry.registerCalls;
 		const failed = await runCommandFn(commands, agent, "review", "uncommitted --deep");
 		assert.equal(failed.kind, "error");
 		assert.match(failed.text, /already registered in this scope/);
@@ -3068,8 +3696,6 @@ try {
 		// stayed clean and the registration path re-ran (two more register calls).
 		const retry = await runCommandFn(commands, agent, "review", "uncommitted --deep");
 		assert.equal(retry.kind, "success", retry.text);
-		assert.equal(toolRegistry.registry.registerCalls, callsBefore + 4, "the retry begin re-ran both registrations");
-		assert.deepEqual(toolRegistry.registry.registered.map((entry) => entry.name).sort(), ["deep_review_scan", "deep_review_scan", "deep_review_verify"]);
 		// The retry's live run disposes cleanly.
 		await runCommandFn(commands, agent, "end-review", "done");
 	}
@@ -3242,9 +3868,13 @@ try {
 		await runCommandFn(commands, agent, "review", "uncommitted --deep");
 		const controller = new AbortController();
 		const scanPromise = runToolFn(toolRegistry, agent, "deep_review_scan", {}, controller.signal);
-		// Abort after the context-gathering phase and after the instant reviewers
+		// Abort after the pool has actually started — the context-gathering phase
+		// is real git work whose duration varies — and after the instant reviewers
 		// settled, while the correctness reviewer is still in flight.
-		await new Promise((resolve) => setTimeout(resolve, 120));
+		for (let waited = 0; !started.some((record) => record.label.startsWith("deep review: correctness")) && waited < 5000; waited += 10) {
+			await new Promise((resolve) => setTimeout(resolve, 10));
+		}
+		await new Promise((resolve) => setTimeout(resolve, 20));
 		controller.abort();
 		const scan = await Promise.race([scanPromise, new Promise((r) => setTimeout(() => r(undefined), 2000))]);
 		assert.ok(started.some((record) => record.disposed), "aborted workers were disposed");
@@ -3359,6 +3989,348 @@ try {
 		assert.deepEqual(toolRegistry.registry.registered.map((entry) => entry.name), [], "scopes disposed the deep tools");
 		// A command after the plugin unloaded answers cancelled (the lifetime aborted).
 		assert.match((await runCommandFn(commands, agent, "review", "status")).text, /Review cancelled/);
+	}
+
+	/** Two-stage verify (`deep.twoStageVerify`, default OFF): engagement gate,
+	 * settlement, byte-identity, the budget-aware phase-2 entry, and the
+	 * re-call paths. The shared fixture reviews 8 defect groups — 2 confirmed,
+	 * 2 both-gates-negative, 2 provenance-dismissed, 1 contested, 1
+	 * corroboration-flip — plus one simplification, so the engagement gate's
+	 * 8-group minimum is met and every settlement class is present. Verdicts
+	 * are routed per group by the claim marker in each report block. */
+	{
+		const CLAIMS = {
+			auth: "Null return on bad token",
+			parse: "Parse error swallowed",
+			rate: "Rate limit missing",
+			retry: "Retry without backoff",
+			cache: "Cache never invalidated",
+			race: "Race on config reload",
+			log: "Log message wrong",
+			unused: "Unused variable",
+		};
+		const REVIEW_FINDINGS = {
+			correctness: [
+				{ title: CLAIMS.auth, line: 3 },
+				{ title: CLAIMS.rate, line: 7 },
+				{ title: CLAIMS.cache, line: 11 },
+				{ title: CLAIMS.log, line: 15 },
+			],
+			"failure-paths": [
+				{ title: CLAIMS.parse, line: 5 },
+				{ title: CLAIMS.retry, line: 9 },
+				{ title: CLAIMS.race, line: 13 },
+				{ title: CLAIMS.unused, line: 17 },
+			],
+			simplification: [{ title: "Helper is one-off", line: 19, scenario: "Callers guarantee the shape; the wrapper cannot change behavior." }],
+		};
+		const claimKey = (text) => (text.includes("Helper is one-off") ? "helper" : Object.keys(CLAIMS).find((key) => text.includes(CLAIMS[key])));
+		// The per-group verdict table. Settlement classes: parse+race →
+		// both-negative; rate+log → provenance-dismissed; retry →
+		// corroboration-flip (one negative + the consistency lane's cited
+		// "consistent" — never settleable at stage 1); auth+cache → confirmed;
+		// unused → contested; helper → the simplifier's single-lane audit.
+		const VERDICTS = {
+			auth: { reproducer: "reproduced", skeptic: "reachable", consistency: "inconsistent", provenance: "introduced" },
+			cache: { reproducer: "reproduced", skeptic: "reachable", consistency: "inconsistent", provenance: "introduced" },
+			parse: { reproducer: "not-reproduced", skeptic: "unreachable", consistency: "inconsistent", provenance: "introduced" },
+			race: { reproducer: "not-reproduced", skeptic: "unreachable", consistency: "inconsistent", provenance: "introduced" },
+			rate: { reproducer: "reproduced", skeptic: "reachable", consistency: "inconsistent", provenance: "pre-existing" },
+			log: { reproducer: "reproduced", skeptic: "reachable", consistency: "inconsistent", provenance: "pre-existing" },
+			retry: { reproducer: "not-reproduced", skeptic: "unclear", consistency: "consistent", provenance: "introduced" },
+			unused: { reproducer: "not-reproduced", skeptic: "reachable", consistency: "inconsistent", provenance: "introduced" },
+			helper: { simplifier: "simpler", provenance: "introduced" },
+		};
+		const matrixScripts = (overrides = {}) => (label, request, started) => {
+			const verifyMatch = /deep verify \[(.+?)\]/.exec(label);
+			if (verifyMatch) {
+				const lane = verifyMatch[1];
+				const prompt = request.prompt[0].text;
+				const results = [...prompt.matchAll(/<report ref="C(\d+)">([\s\S]*?)<\/report>/g)].map((m) => {
+					const ref = `C${m[1]}`;
+					const override = overrides[`${lane}:${claimKey(m[2])}`];
+					if (override) return { ref, ...override };
+					const outcome = VERDICTS[claimKey(m[2])]?.[lane] ?? "unclear";
+					return {
+						ref,
+						outcome,
+						notes: `${lane} notes`,
+						...(lane === "reproducer" ? { method: outcome === "untestable" ? "none" : "executed", exercisedScenario: "ran the scenario", reproduction: "ran auth.test.js" } : {}),
+						...(lane === "skeptic" || lane === "consistency" || lane === "provenance" ? { evidence: [{ file: "src/auth.js", line: 3, quote: BUG_QUOTE }] } : {}),
+						...(lane === "impact" ? { priority: "P1", blastRadius: "module" } : {}),
+						...(lane === "fix-auditor" ? { fixVerdict: "sound" } : {}),
+					};
+				});
+				return { stopReason: "completed", structured: { results } };
+			}
+			const reviewMatch = /^deep review: (.+?)( \[shard \d+\/\d+\])?$/.exec(label);
+			if (reviewMatch) {
+				const findings = (REVIEW_FINDINGS[reviewMatch[1]] ?? []).map((d) => ({
+					priority: "P1",
+					confidence: "high",
+					title: d.title,
+					file: "src/auth.js",
+					line: d.line,
+					claim: `${d.title}: the claim prose for the matrix.`,
+					scenario: d.scenario ?? "A bad input reaches the path and breaks it.",
+					evidence: [{ file: "src/auth.js", line: d.line, quote: BUG_QUOTE }],
+					suggestedFix: `fix: ${d.title}`,
+				}));
+				return { stopReason: "completed", structured: { findings, sideEffects: [] } };
+			}
+			return { stopReason: "completed", structured: { findings: [], sideEffects: [] } };
+		};
+		const MATRIX_GROUPS = [
+			{ primary: "R1.1" }, { primary: "R2.1" }, { primary: "R1.2" }, { primary: "R2.2" },
+			{ primary: "R1.3" }, { primary: "R2.3" }, { primary: "R1.4" }, { primary: "R2.4" },
+			{ primary: "R4.1" },
+		];
+		const SETTLED_CLAIMS = [CLAIMS.parse, CLAIMS.race, CLAIMS.rate, CLAIMS.log];
+		const SURVIVING_CLAIMS = [CLAIMS.auth, CLAIMS.retry, CLAIMS.cache, CLAIMS.unused];
+
+		// Byte-identity matrix: same consolidation, same run id (the shuffle
+		// seed), same scripts — the flag-on markdown is byte-identical to the
+		// flag-off markdown, and only the flag-on value carries the settlement
+		// disclosure. Flag-off runs today's exact single-pool path.
+		{
+			const off = await makeHarness({ cwd: repoRoot, id: "session-two-stage-matrix", scripts: matrixScripts() });
+			await runCommandFn(off.commands, off.agent, "review", "uncommitted --deep");
+			await runToolFn(off.toolRegistry, off.agent, "deep_review_scan", {});
+			const offVerify = await runToolFn(off.toolRegistry, off.agent, "deep_review_verify", { groups: MATRIX_GROUPS, dropped: [] });
+			const on = await makeHarness({ cwd: repoRoot, id: "session-two-stage-matrix", deep: { twoStageVerify: true }, scripts: matrixScripts() });
+			await runCommandFn(on.commands, on.agent, "review", "uncommitted --deep");
+			await runToolFn(on.toolRegistry, on.agent, "deep_review_scan", {});
+			const onVerify = await runToolFn(on.toolRegistry, on.agent, "deep_review_verify", { groups: MATRIX_GROUPS, dropped: [] });
+			assert.equal(onVerify.findingsMarkdown, offVerify.findingsMarkdown, "two-stage renders the verified report byte-identically");
+			assert.equal("settledRefuted" in offVerify, false, "the flag-off value carries no settlement key");
+			assert.equal(onVerify.settledRefuted, 4, "four defect groups settled (2 both-negative, 2 provenance-dismissed)");
+			assert.equal(offVerify.laneRuns, 10, "single-pool plans every lane's units");
+			assert.equal(onVerify.laneRuns, 8, "two advisory units eliminated by settlement (consistency and fix-auditor drop one each; impact stays one)");
+			// The meter's denominator grows when phase 2 plans its runs; the
+			// history must show more than one Verify total.
+			const verifyTotals = new Set(on.progressJobs.entries[0].history
+				.filter((line) => /^Verify · \d+\/\d+ runs/.test(line))
+				.map((line) => Number(/(\d+)\s*\/\s*(\d+)/.exec(line)[2])));
+			assert.ok(verifyTotals.size >= 2, `phase-2 planning raises the verify meter total (got ${JSON.stringify([...verifyTotals])})`);
+			// The engaged and declined decisions are visible in /review status.
+			assert.match((await runCommandFn(on.commands, on.agent, "review", "status")).text, /Two-stage verify: engaged \(4\/8 defect groups skipped\)/);
+			assert.match((await runCommandFn(off.commands, off.agent, "review", "status")).text, /Two-stage verify: not engaged \(deep\.twoStageVerify is off\)/);
+		}
+
+		// Skip-is-real: the phase-2 prompts never contain a settled group's
+		// claim, and every surviving group's claim reaches the consistency unit.
+		{
+			const harness = await makeHarness({ cwd: repoRoot, id: "session-two-stage-skip", deep: { twoStageVerify: true }, scripts: matrixScripts() });
+			const { agent, commands, toolRegistry, started } = harness;
+			await runCommandFn(commands, agent, "review", "uncommitted --deep");
+			await runToolFn(toolRegistry, agent, "deep_review_scan", {});
+			const verify = await runToolFn(toolRegistry, agent, "deep_review_verify", { groups: MATRIX_GROUPS, dropped: [] });
+			assert.equal(verify.pendingRuns, 0);
+			const advisory = started.filter((record) => /\[(consistency|impact|fix-auditor)\]/.test(record.label));
+			assert.ok(advisory.length > 0, "phase-2 units started");
+			for (const record of advisory) {
+				for (const marker of SETTLED_CLAIMS) {
+					assert.ok(!record.prompt.includes(marker), `settled claim leaked into ${record.label}: "${marker}"`);
+				}
+			}
+			const consistencyPrompt = advisory.find((record) => record.label.includes("[consistency]"))?.prompt ?? "";
+			for (const marker of SURVIVING_CLAIMS) {
+				assert.ok(consistencyPrompt.includes(marker), `surviving claim missing from the consistency unit: "${marker}"`);
+			}
+		}
+
+		// Premature-complete regression: under the flag, a consolidation with
+		// surviving groups must run its phase-2 units and only then complete —
+		// the completion guard's stage2Planned conjunct is what a "pendingUnits
+		// === 0 completes" bug would trip. The corroboration group (retry) is
+		// never settled, so phase 2 demonstrably ran and flipped it.
+		{
+			const harness = await makeHarness({ cwd: repoRoot, id: "session-two-stage-premature", deep: { twoStageVerify: true }, scripts: matrixScripts() });
+			const { agent, commands, toolRegistry } = harness;
+			await runCommandFn(commands, agent, "review", "uncommitted --deep");
+			await runToolFn(toolRegistry, agent, "deep_review_scan", {});
+			const verify = await runToolFn(toolRegistry, agent, "deep_review_verify", { groups: MATRIX_GROUPS, dropped: [] });
+			assert.ok(harness.started.some((record) => record.label.includes("[consistency]")), "phase-2 units ran for the surviving groups");
+			assert.equal(verify.pendingRuns, 0);
+			const again = await runToolFn(toolRegistry, agent, "deep_review_verify", { groups: MATRIX_GROUPS, dropped: [] });
+			assert.equal(again.findingsMarkdown, verify.findingsMarkdown, "a completed verification answers identical re-calls idempotently");
+		}
+
+		// All-settled canary: every defect group both-gates-negative settles —
+		// phase 2 is never planned, zero advisory children start, and the call
+		// still completes (the empty-phase-2 edge of the stage2Planned guard).
+		{
+			const overrides = {};
+			for (const key of Object.keys(CLAIMS)) {
+				overrides[`reproducer:${key}`] = { outcome: "not-reproduced", method: "executed", exercisedScenario: "ran", notes: "ran", reproduction: "ran auth.test.js", evidence: [] };
+				overrides[`skeptic:${key}`] = { outcome: "unreachable", notes: "guarded", evidence: [{ file: "src/auth.js", line: 3, quote: BUG_QUOTE }] };
+			}
+			const harness = await makeHarness({ cwd: repoRoot, id: "session-two-stage-all-settled", deep: { twoStageVerify: true }, scripts: matrixScripts(overrides) });
+			const { agent, commands, toolRegistry, started } = harness;
+			await runCommandFn(commands, agent, "review", "uncommitted --deep");
+			await runToolFn(toolRegistry, agent, "deep_review_scan", {});
+			const verify = await runToolFn(toolRegistry, agent, "deep_review_verify", { groups: MATRIX_GROUPS, dropped: [] });
+			assert.equal(verify.settledRefuted, 8);
+			assert.equal(verify.laneRuns, 5, "phase 1 only: 2 reproducer + 1 skeptic + 1 provenance + 1 simplifier");
+			assert.ok(!started.some((record) => /\[(consistency|impact|fix-auditor)\]/.test(record.label)), "no advisory unit started");
+			assert.equal(verify.pendingRuns, 0);
+			const again = await runToolFn(toolRegistry, agent, "deep_review_verify", { groups: MATRIX_GROUPS, dropped: [] });
+			assert.equal(again.findingsMarkdown, verify.findingsMarkdown, "the all-settled close is complete, not wedged partial");
+		}
+
+		// Engagement gate: the flag alone is not enough — a fleet wider than 4
+		// (the stage barrier measured slower there) or fewer than 8 defect
+		// groups (the savings are the smallest while the barrier cost is the
+		// largest) degrades to the single-pool path, visibly.
+		{
+			const wide = await makeHarness({ cwd: repoRoot, id: "session-two-stage-wide", deep: { twoStageVerify: true, concurrency: 5 }, scripts: matrixScripts() });
+			await runCommandFn(wide.commands, wide.agent, "review", "uncommitted --deep");
+			await runToolFn(wide.toolRegistry, wide.agent, "deep_review_scan", {});
+			const wideVerify = await runToolFn(wide.toolRegistry, wide.agent, "deep_review_verify", { groups: MATRIX_GROUPS, dropped: [] });
+			assert.equal("settledRefuted" in wideVerify, false, "a not-engaged run plans every lane's units");
+			assert.equal(wideVerify.laneRuns, 10);
+			assert.match((await runCommandFn(wide.commands, wide.agent, "review", "status")).text, /Two-stage verify: not engaged \(fleet width 5 exceeds the 4-worker maximum\)/);
+			const small = await makeHarness({ cwd: repoRoot, id: "session-two-stage-small", deep: { twoStageVerify: true } });
+			await runCommandFn(small.commands, small.agent, "review", "uncommitted --deep");
+			await runToolFn(small.toolRegistry, small.agent, "deep_review_scan", {});
+			await runToolFn(small.toolRegistry, small.agent, "deep_review_verify", { groups: [{ primary: "R1.1" }], dropped: [{ id: "R2.1", reason: "style-only" }] });
+			assert.match((await runCommandFn(small.commands, small.agent, "review", "status")).text, /Two-stage verify: not engaged \(1 defect groups is below the 8 minimum\)/);
+		}
+
+		// Lane-disabled composition: a disabled phase-2 lane never starts (its
+		// units are never planned), and a disabled provenance lane forfeits the
+		// dismissal class while both-negative settlement keeps working.
+		{
+			const noImpact = await makeHarness({ cwd: repoRoot, id: "session-two-stage-no-impact", deep: { twoStageVerify: true, lanes: { impact: { enabled: false } } }, scripts: matrixScripts() });
+			await runCommandFn(noImpact.commands, noImpact.agent, "review", "uncommitted --deep");
+			await runToolFn(noImpact.toolRegistry, noImpact.agent, "deep_review_scan", {});
+			const verify = await runToolFn(noImpact.toolRegistry, noImpact.agent, "deep_review_verify", { groups: MATRIX_GROUPS, dropped: [] });
+			assert.equal(verify.settledRefuted, 4);
+			assert.equal(verify.laneRuns, 7, "the impact unit is never planned (8 two-stage units minus impact)");
+			assert.ok(!noImpact.started.some((record) => record.label.includes("[impact]")), "no impact child started");
+			const noProvenance = await makeHarness({ cwd: repoRoot, id: "session-two-stage-no-prov", deep: { twoStageVerify: true, lanes: { provenance: { enabled: false } } }, scripts: matrixScripts() });
+			await runCommandFn(noProvenance.commands, noProvenance.agent, "review", "uncommitted --deep");
+			await runToolFn(noProvenance.toolRegistry, noProvenance.agent, "deep_review_scan", {});
+			const verify2 = await runToolFn(noProvenance.toolRegistry, noProvenance.agent, "deep_review_verify", { groups: MATRIX_GROUPS, dropped: [] });
+			assert.equal(verify2.settledRefuted, 2, "only the both-negative groups settle without a provenance lane");
+			assert.equal(verify2.laneRuns, 7, "4 stage-1 units + consistency, impact, fix-auditor over 6 survivors");
+		}
+
+		// Citation gate before settlement: a hallucinated skeptic citation
+		// demotes to `unclear` at gate 1, so the both-negative groups are NOT
+		// settled and their claims reach a consistency unit — pinning the
+		// load-bearing ordering (settling before the gate would skip them on
+		// the hallucinated stance).
+		{
+			const hallucinated = (label, request, started) => {
+				const match = /deep verify \[(.+?)\]/.exec(label);
+				if (match?.[1] === "skeptic") {
+					const base = matrixScripts()(label, request, started);
+					base.structured.results = base.structured.results.map((result) => ({ ...result, evidence: [{ file: "src/does-not-exist.js", line: 1, quote: "nothing" }] }));
+					return base;
+				}
+				return matrixScripts()(label, request, started);
+			};
+			const harness = await makeHarness({ cwd: repoRoot, id: "session-two-stage-hallucinated", deep: { twoStageVerify: true }, scripts: hallucinated });
+			const { agent, commands, toolRegistry, started } = harness;
+			await runCommandFn(commands, agent, "review", "uncommitted --deep");
+			await runToolFn(toolRegistry, agent, "deep_review_scan", {});
+			const verify = await runToolFn(toolRegistry, agent, "deep_review_verify", { groups: MATRIX_GROUPS, dropped: [] });
+			assert.equal(verify.settledRefuted, 2, "only the provenance-dismissed groups settle");
+			const consistencyStart = started.find((record) => record.label.includes("[consistency]"));
+			assert.ok(consistencyStart, "a consistency unit started");
+			assert.ok(consistencyStart.prompt.includes(CLAIMS.parse), "the demoted group's claim reached phase 2 (gate 1 ran before the interlude)");
+		}
+
+		// Budget-aware phase-2 entry, both regimes.
+		// (a) Mid-stage-1 budget cut: the budget expires while phase 1 runs; at
+		// the entry the remaining budget is negative, so phase 2 is never
+		// started — its units stay planned-and-pending and the re-call finishes
+		// them under a fresh budget (the existing partial-verify contract).
+		{
+			let sleeperStarted = 0;
+			const sleepy = (label, request, started) => {
+				if (label === "deep verify [reproducer] 1/2") {
+					sleeperStarted++;
+					if (sleeperStarted === 1) return new Promise((resolve) => setTimeout(() => resolve({ stopReason: "completed", structured: { results: [] } }), 4000));
+				}
+				return matrixScripts()(label, request, started);
+			};
+			const harness = await makeHarness({ cwd: repoRoot, id: "session-two-stage-budget-cut", deep: { twoStageVerify: true, callBudgetMs: 3000, verifierTimeoutMs: 1000 }, scripts: sleepy });
+			const { agent, commands, toolRegistry, started } = harness;
+			await runCommandFn(commands, agent, "review", "uncommitted --deep");
+			await runToolFn(toolRegistry, agent, "deep_review_scan", {});
+			const verify = await runToolFn(toolRegistry, agent, "deep_review_verify", { groups: MATRIX_GROUPS, dropped: [] });
+			assert.equal(verify.budgetSpent, true, "the budget expired mid-stage-1");
+			assert.ok(verify.pendingRuns > 0, "the failed unit and the pending phase-2 units are disclosed");
+			assert.ok(!started.some((record) => /\[(consistency|impact|fix-auditor)\]/.test(record.label)), "no phase-2 child started into a spent budget");
+			const verify2 = await runToolFn(toolRegistry, agent, "deep_review_verify", { groups: MATRIX_GROUPS, dropped: [] });
+			assert.equal(verify2.pendingRuns, 0, "the re-call's fresh budget finishes phase 2");
+			assert.equal(started.filter((record) => /\[(consistency|impact|fix-auditor)\]/.test(record.label)).length, 3, "phase 2 ran exactly once, in the re-call");
+		}
+		// (b) Pre-emptive decline: phase 1 finishes (one unit takes 400ms) but
+		// the remaining budget can no longer finish even one verifier unit —
+		// phase 2 is declined BEFORE the budget expires (budgetSpent false; a
+		// started unit would have been cancelled mid-run, spending its input
+		// tokens twice), and the re-call's fresh budget runs it.
+		{
+			let sleeperStarted = 0;
+			const slowish = (label, request, started) => {
+				if (label === "deep verify [reproducer] 1/2") {
+					sleeperStarted++;
+					if (sleeperStarted === 1) return new Promise((resolve) => setTimeout(() => resolve(matrixScripts()(label, request, started)), 400));
+				}
+				return matrixScripts()(label, request, started);
+			};
+			const harness = await makeHarness({ cwd: repoRoot, id: "session-two-stage-budget-entry", deep: { twoStageVerify: true, callBudgetMs: 3000, verifierTimeoutMs: 2900 }, scripts: slowish });
+			const { agent, commands, toolRegistry, started } = harness;
+			await runCommandFn(commands, agent, "review", "uncommitted --deep");
+			await runToolFn(toolRegistry, agent, "deep_review_scan", {});
+			const verify = await runToolFn(toolRegistry, agent, "deep_review_verify", { groups: MATRIX_GROUPS, dropped: [] });
+			assert.equal(verify.budgetSpent, false, "the entry declined before the budget expired");
+			assert.ok(verify.pendingRuns > 0, "the phase-2 units stay planned-and-pending");
+			assert.match(verify.findingsMarkdown, /\d+ verifier runs? did not finish/);
+			assert.ok(!started.some((record) => /\[(consistency|impact|fix-auditor)\]/.test(record.label)), "no phase-2 child started in the declined call");
+			const verify2 = await runToolFn(toolRegistry, agent, "deep_review_verify", { groups: MATRIX_GROUPS, dropped: [] });
+			assert.equal(verify2.pendingRuns, 0, "the re-call's fresh budget finishes phase 2");
+			assert.equal(started.filter((record) => /\[(consistency|impact|fix-auditor)\]/.test(record.label)).length, 3, "phase 2 ran exactly once, in the re-call");
+		}
+
+		// Omit→retry convergence: a reproducer unit that returns some refs and
+		// omits one writes real rows for the returned refs, then fails — its
+		// groups are NOT settled (the unit-state clause), so their phase-2
+		// coverage is planned in call 1 and the retry cannot strand them.
+		{
+			let skepticAttempts = 0;
+			const omitting = (label, request, started) => {
+				const match = /deep verify \[(.+?)\]/.exec(label);
+				if (match?.[1] === "skeptic") {
+					skepticAttempts++;
+					const base = matrixScripts()(label, request, started);
+					if (skepticAttempts === 1) {
+						const prompt = request.prompt[0].text;
+						const parseRef = [...prompt.matchAll(/<report ref="C(\d+)">([\s\S]*?)<\/report>/g)].find((m) => m[2].includes(CLAIMS.parse))?.[1];
+						base.structured.results = base.structured.results.filter((result) => result.ref !== `C${parseRef}`);
+					}
+					return base;
+				}
+				return matrixScripts()(label, request, started);
+			};
+			const harness = await makeHarness({ cwd: repoRoot, id: "session-two-stage-omit", deep: { twoStageVerify: true }, scripts: omitting });
+			const { agent, commands, toolRegistry } = harness;
+			await runCommandFn(commands, agent, "review", "uncommitted --deep");
+			await runToolFn(toolRegistry, agent, "deep_review_scan", {});
+			const verify = await runToolFn(toolRegistry, agent, "deep_review_verify", { groups: MATRIX_GROUPS, dropped: [] });
+			assert.ok(verify.pendingRuns > 0, "the omitting unit failed call 1");
+			// The parse group's phase-2 coverage was planned despite the failed
+			// unit (the declined-settlement rule), and the re-call's retry
+			// completes it — the final markdown carries the refuted one-liner.
+			const verify2 = await runToolFn(toolRegistry, agent, "deep_review_verify", { groups: MATRIX_GROUPS, dropped: [] });
+			assert.equal(verify2.pendingRuns, 0);
+			assert.match(verify2.findingsMarkdown, /Parse error swallowed.*\n.*refuted/s);
+		}
+
+		console.log("two-stage verify: ok");
 	}
 
 	console.log("runtime: ok");

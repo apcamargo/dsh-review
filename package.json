@@ -1,7 +1,8 @@
 {
   "name": "@apcamargo/dsh-review",
-  "version": "0.2.2",
+  "version": "0.2.5",
   "description": "Adds /review and /end-review code-review commands to DeepSeek Harness",
+  "icon": "./icon.png",
   "type": "module",
   "main": "lib/index.js",
   "types": "lib/types/index.d.ts",
@@ -18,15 +19,19 @@
   "files": [
     "CHANGELOG.md",
     "cordis.patch.yml",
+    "icon.png",
     "lib/client.js",
     "lib/commands.js",
     "lib/config.js",
     "lib/fleet",
     "lib/git.js",
     "lib/index.js",
+    "lib/progress.js",
     "lib/prompts.js",
     "lib/source.js",
+    "lib/subagent-pool.js",
     "lib/state.js",
+    "lib/title.js",
     "lib/types/**/*.d.ts",
     "locale",
     "package.json"
@@ -42,25 +47,26 @@
     "url": "git+https://github.com/apcamargo/dsh-review.git"
   },
   "scripts": {
-    "test": "node test/smoke.js && node test/integration.js && node test/e2e.js && node test/fleet.js && node test/client-ui.js && node test/seam-contract.js"
+    "test": "node test/title.js && node test/smoke.js && node test/concurrency.js && node test/integration.js && node test/e2e.js && node test/fleet.js && node test/progress.js && node test/client-ui.js && node test/seam-contract.js"
   },
   "dependencies": {
-    "@deepseek-ai/schemastery": "~3.18.5",
+    "@deepseek-ai/schemastery": "~3.19.0",
     "zod": "^4.4.3"
   },
   "peerDependencies": {
-    "@deepseek-ai/cordis": "~4.0.5",
-    "@deepseek-ai/dsh-commands": "^0.2.1-rc.2",
-    "@deepseek-ai/dsh-llm": "^0.2.1-rc.2",
-    "@deepseek-ai/dsh-sandbox": "^0.2.1-rc.2",
-    "@deepseek-ai/dsh-scope": "^0.2.1-rc.2",
-    "@deepseek-ai/dsh-subagent": "^0.2.1-rc.2",
-    "@deepseek-ai/dsh-storage-domain": "^0.2.1-rc.2",
-    "@deepseek-ai/dsh-subprocess": "^0.2.1-rc.2",
-    "@deepseek-ai/dsh-tools": "^0.2.1-rc.2"
+    "@deepseek-ai/cordis": "~4.1.0",
+    "@deepseek-ai/dsh-commands": ">=0.2.2-rc.2 <0.2.3-0",
+    "@deepseek-ai/dsh-llm": ">=0.2.2-rc.2 <0.2.3-0",
+    "@deepseek-ai/dsh-sandbox": ">=0.2.2-rc.2 <0.2.3-0",
+    "@deepseek-ai/dsh-scope": ">=0.2.2-rc.2 <0.2.3-0",
+    "@deepseek-ai/dsh-subagent": ">=0.2.2-rc.2 <0.2.3-0",
+    "@deepseek-ai/dsh-storage-domain": ">=0.2.2-rc.2 <0.2.3-0",
+    "@deepseek-ai/dsh-subprocess": ">=0.2.2-rc.2 <0.2.3-0",
+    "@deepseek-ai/dsh-tools": ">=0.2.2-rc.2 <0.2.3-0"
   },
   "engines": {
-    "node": ">=22"
+    "dsh": ">=0.2.2-rc.2 <0.2.3-0",
+    "node": ">=24.9.0"
   },
   "dsh": {
     "bundle": {
@@ -71,14 +77,14 @@
     }
   },
   "devDependencies": {
-    "@deepseek-ai/cordis": "~4.0.5",
-    "@deepseek-ai/dsh-commands": "^0.2.1-rc.2",
-    "@deepseek-ai/dsh-llm": "^0.2.1-rc.2",
-    "@deepseek-ai/dsh-sandbox": "^0.2.1-rc.2",
-    "@deepseek-ai/dsh-scope": "^0.2.1-rc.2",
-    "@deepseek-ai/dsh-subagent": "^0.2.1-rc.2",
-    "@deepseek-ai/dsh-subagent-spawn-in-process": "^0.2.1-rc.2",
-    "@deepseek-ai/dsh-tools": "^0.2.1-rc.2"
+    "@deepseek-ai/cordis": "~4.1.0",
+    "@deepseek-ai/dsh-commands": ">=0.2.2-rc.2 <0.2.3-0",
+    "@deepseek-ai/dsh-llm": ">=0.2.2-rc.2 <0.2.3-0",
+    "@deepseek-ai/dsh-sandbox": ">=0.2.2-rc.2 <0.2.3-0",
+    "@deepseek-ai/dsh-scope": ">=0.2.2-rc.2 <0.2.3-0",
+    "@deepseek-ai/dsh-subagent": ">=0.2.2-rc.2 <0.2.3-0",
+    "@deepseek-ai/dsh-subagent-spawn-in-process": ">=0.2.2-rc.2 <0.2.3-0",
+    "@deepseek-ai/dsh-tools": ">=0.2.2-rc.2 <0.2.3-0"
   },
   "peerDependenciesMeta": {
     "@deepseek-ai/dsh-sandbox": {

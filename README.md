@@ -1,10 +1,10 @@
 # dsh-review
 
-A DeepSeek Harness plugin that adds a code review workflow to `/review` and `/end-review`.
+`dsh-review` adds `/review` and `/end-review` commands to DeepSeek Harness.
 
-`/review --deep` runs the review as a fleet: one fresh reviewer per lens and file shard scans the change in parallel, then independent adversarial verifier lanes, each blind to the orchestrator and to every other lane, try to break every finding before it reaches the report. With `--aggressive`, unproven findings are reported as suspicions instead of being withheld.
+You can review uncommitted changes, a branch diff, one commit, a GitHub pull request checked out through `gh`, or a snapshot of specific paths. Each finding has a priority from P0 to P3 and a confidence label.
 
-It reviews uncommitted changes, changes against a base branch, a single commit, a GitHub pull request (checked out locally through `gh`), or a set of paths as a snapshot. Findings get a priority from `[P0]` to `[P3]` and a confidence level. Two kinds of non-blocking notes are kept separate from the fix items: Side Effects & Breaking Changes, and Simplification Opportunities, behavior-preserving cleanups reported with a concrete suggested change.
+Deep review runs several reviewers in parallel, then has independent verifiers challenge their findings. `--aggressive` also includes unresolved findings, labeled as suspicions.
 
 ## Install
 
@@ -12,84 +12,72 @@ It reviews uncommitted changes, changes against a base branch, a single commit, 
 dsh plugin --profile web add https://github.com/apcamargo/dsh-review.git
 ```
 
-The package declares a `dsh.bundle` manifest, so `dsh plugin add` enables it as a profile layer automatically. To enable it by hand instead, add the row below to the profile's patch layer, `$DSH_HOME/profiles/web/cordis.patch.yml`:
+To enable the plugin manually, add this to `$DSH_HOME/profiles/web/cordis.patch.yml`:
 
 ```yaml
 - id: review
   name: "@apcamargo/dsh-review"
 ```
 
-Restart the harness; plugins load at boot. `dsh --profile web --dump-config` shows the composition.
-
-This release tracks harness 0.2.1-rc.2. Older builds fail the fleet's capability preflight by design.
-
-## Quick reference
-
-```bash
-/review                           # review uncommitted changes (the default)
-/review branch [<name>]           # base branch by name, or main/master when omitted
-/review commit abc123
-/review pr 123                    # or a full GitHub PR URL
-/review path src docs             # snapshot review, not a diff; @-references work too
-/review check the error handling  # any other text becomes the review focus
-/review instructions "prefer fail-fast error handling"   # stored for the session; `clear` removes them
-/review --deep                    # fleet review: scan, verify, consolidate
-/review --deep --aggressive       # fleet review; unproven findings reported as suspicions
-/review status
-/end-review                       # default: summarize
-/end-review fix
-/end-review done
-```
+Restart the harness after installing. This release supports DSH 0.2.2-rc.2 and later 0.2.2 releases. DSH 0.2.1 and 0.2.3 prereleases are not supported. If your installation provides its own Node runtime, you need Node 24.9 or newer.
 
 ## Commands
 
-Diff modes require a git repository.
+Diff modes need a git repository. You can combine flags with any mode, as in `/review pr 123 --deep --aggressive`.
 
 | Command | Description |
 | --- | --- |
-| `/review` or `/review uncommitted` | Reviews the working tree: staged, unstaged, and untracked files. |
-| `/review branch [<name>]` | Reviews the changes against a base branch: the named one, or the repository's default. |
-| `/review commit <sha> [<title>]` | Reviews one commit; text after the SHA becomes the review title. |
-| `/review pr <number\|url>` | Checks the PR out locally through `gh` and reviews it against its base branch. Needs `gh` installed and signed in, and blocks on uncommitted changes to tracked files. |
-| `/review path <paths...>` | Reviews the paths as a snapshot, not a diff. Skips hidden files (except `.agents`) and `node_modules`, `dist`, `build`, `coverage`, `vendor`. |
-| `/review <focus text>` | Any other text becomes the review focus; the reviewer decides what to inspect. |
-| `/review instructions <text>` | Stores custom instructions appended to every review this session. The bare word `clear` removes them; quote it to store the literal word. |
+| `/review` or `/review uncommitted` | Reviews staged, unstaged and untracked changes in the working tree. |
+| `/review branch [<name>]` | Reviews changes against a named branch, or the repository's default. |
+| `/review commit <sha> [<title>]` | Reviews one commit. Text after the SHA becomes the review title. |
+| `/review pr <number\|url>` | Checks the PR out through `gh` and reviews it against its base branch. You need `gh` installed and signed in. The command refuses to run with uncommitted changes to tracked files. |
+| `/review path <paths...>` | Reviews a snapshot of the paths, not a diff. Skips hidden files except `.agents`, plus `node_modules`, `dist`, `build`, `coverage`, `vendor`. |
+| `/review <focus text>` | Treats any other text as the focus. The reviewer decides what to inspect. |
+| `/review instructions <text>` | Adds instructions to every review in this session. Use `clear` to remove them, or quote it to store the literal word. |
 | `/review status` | Shows whether a review is active, its target, and the stored instructions. |
 
-Composer file attachments become snapshot targets: they merge with `/review path`, and are refused in diff modes, with free-form focus text, and as images.
+Composer file attachments become snapshot targets. You can combine them with `/review path`, but not with diff modes or focus text. Image attachments are not supported.
 
 | Flag | Description |
 | --- | --- |
-| `--extra "<instruction>"` | Adds one instruction to any mode, on top of stored session instructions. |
-| `--aggressive` | Reports candidates instead of withholding them: every finding keeps a confidence label and stays grounded in the real diff. Composes with any mode. |
-| `--deep` | Runs the fleet review, described below. |
-| `--timeout <seconds>` | With `--deep`, sets both fleet worker time limits for this run. |
-| `--concurrency <workers>` | With `--deep`, sets the fleet pool size for this run; capped to the harness's active-subagent capacity. |
+| `--aggressive` | Reports unresolved candidates as suspicions, with confidence labels and references to the diff. |
+| `--deep` | Runs the deep review described below. |
+| `--timeout <seconds>` | With `--deep`, sets both worker time limits for this run. |
+| `--concurrency <workers>` | Limits workers or ordinary subagents for this run, without changing other sessions. The harness's active-subagent limit still applies. |
+| `--retries <n>` | With `--deep`, sets retries per failed reviewer or verifier. `0` disables retries, but workers still run once. |
 
 ### `/end-review [summarize|fix|done]`
 
-- `summarize` (the default) queues a structured handoff: scope, verdict, findings, and an ordered fix queue.
-- `fix` queues a follow-up turn that implements the findings in priority order.
-- `done` clears the session back to ordinary coding work.
+- `summarize` (the default) queues a handoff covering the scope, verdict, findings and ordered fixes.
+- `fix` queues a follow-up turn to fix findings in priority order.
+- `done` ends the review and returns the session to ordinary coding work.
 - `status` shows the review state without finishing it.
 
-Findings show up as an ordinary turn, so you can talk to the reviewer while it works.
+The reviewer responds in chat, and you can send messages while it works.
+
+## Report format
+
+The report opens with a verdict, followed by findings sorted from P0 to P3, simplification opportunities, and side effects or breaking changes. Each finding shows its confidence, location, problem, impact and suggested fix.
+
+Simplifications and side effects are advisory. They don't change the verdict, and `/end-review fix` ignores them.
+
+Deep reports add verification results and a `Review details` appendix for unverified, dismissed or dropped candidates. Both report types warn you about incomplete verification and working-tree problems.
 
 ## Deep review (`--deep`)
 
-Deep review costs many times a regular review and takes much longer. `/review --deep [mode]` runs three stages through the existing agent loop:
+By default, deep review can use up to 15 reviewers and 40 verifier runs. Expect much higher costs and a longer wait than with a regular review.
 
-1. **Scan.** One fresh reviewer per lens (correctness, failure paths, security, contracts, consistency, propagation, simplification; `performance` opt-in) reviews the change in parallel; large diffs shard the file-local lenses.
-2. **Consolidate.** The orchestrator groups duplicate findings by root cause and drops what does not qualify.
-3. **Verify.** Independent adversarial verifier lanes (reproducer, skeptic, consistency, provenance, impact, fix-auditor, simplifier) judge each finding from one dimension. The lanes read only the stored claims, stripped of reviewer identity and shuffled per lane, so no lane can see another's reasoning.
+1. **Scan.** Reviewers check correctness, failure paths, security, contracts, consistency, propagation and simplification. Performance review is opt-in. Large diffs are split into file shards.
+2. **Consolidate.** The plugin groups duplicate findings by root cause.
+3. **Verify.** Independent lanes test each finding's reproducibility, validity, consistency, provenance, impact and suggested fix.
 
-Only findings the lanes confirm reach the report; contested, inconclusive and unverified ones are withheld as one-liners, and the provenance lane dismisses findings that predate the change or are intentional. The orchestrator copies the verified findings into the report and cannot rewrite them; it also adds a per-finding lane verdict table, coverage, and the Side Effects & Breaking Changes and Simplification Opportunities sections. Simplifications never change the verdict and never enter the fix queue: `/end-review fix` treats them as informational.
+Only confirmed findings reach `Findings` by default. `Review details` keeps contested and unverified candidates, along with findings rejected because they predate the change or describe intentional behavior. With `--aggressive`, unresolved candidates appear as labeled suspicions.
 
-Your typed messages during a deep review reach every worker started after them, and the session's stored instructions, `--extra` text and project `REVIEW_GUIDELINES.md` ride to every fleet worker.
+Workers see the project's `REVIEW_GUIDELINES.md` and your stored instructions. If you send a message during a deep review, workers started afterward see that too.
 
 ### Deep review config
 
-Supply the settings with a `config:` row in the profile patch or your `cordis.yml`:
+Configure deep review in the profile patch or your `cordis.yml`:
 
 ```yaml
 - insert:
@@ -101,21 +89,29 @@ Supply the settings with a `config:` row in the profile patch or your `cordis.ym
           callBudgetMs: 900000
 ```
 
-Config is validated when the plugin starts and re-checked at `/review --deep` time, so a bad value fails loudly.
-
 | Field | Default | Meaning |
 | --- | --- | --- |
-| `deep.reviewerProvider` | `spawn` | The `ctx.subagents` provider the fleet runs on. |
-| `deep.reviewerAgentOptions` / `verifierAgentOptions` | none | Model and route for reviewers and verifier lanes; a verifier model unlike the reviewers' makes verification more independent. |
-| `deep.lenses` | all seven | Which reviewer lenses run. |
-| `deep.reviewerTools` | `bash, read, grep, glob` | Tools the workers may use. |
-| `deep.maxReviewers` | `15` | Reviewer runs in one scan. |
-| `deep.shardThresholdLines` | `1500` | Changed lines above which the file-local lenses shard. |
-| `deep.concurrency` | `3` | Fleet workers running at once, shared by scan and verify; capped to the harness's active-subagent capacity. |
-| `deep.reviewerTimeoutMs` / `verifierTimeoutMs` | `1200000` / `600000` | Per-worker time limits; the `--timeout` flag overrides both for one review. |
-| `deep.callBudgetMs` | `2400000` | Wall-clock budget of one scan or verify call; an explicit value is a hard cap. |
-| `deep.maxFindingsPerReviewer` / `maxVerifications` / `maxVerifierRuns` | `15` / `30` / `40` | Cost caps of one deep review. |
-| `deep.minReviewerSuccess` | `0.5` | Fraction of reviewers that must succeed for the scan to count. |
-| `deep.reviewerRetries` / `verifierRetries` | `1` | Retries of a failed worker run. |
-| `deep.lanes.<id>.{enabled, chunkSize, agentOptions}` | none | Per-lane settings; the reproducer, skeptic and simplifier cannot be disabled. |
-| `deep.maxSteeringEntries` / `maxSteeringChars` | `8` / `1500` | User messages kept as steering. |
+| `deep.reviewerProvider` | `spawn` | Subagent provider for reviewers and verifiers. |
+| `deep.reviewerAgentOptions` / `verifierAgentOptions` | none | Model and route per role. Using different models for reviewers and verifiers makes verification more independent. |
+| `deep.lenses` | all seven | Reviewer lenses to run. |
+| `deep.reviewerTools` | `bash, read, grep, glob` | Tools workers may use. |
+| `deep.maxReviewers` | `15` | Reviewer runs per scan. |
+| `deep.shardThresholdLines` | `1500` | Changed lines above which file-local lenses split the diff into shards. |
+| `deep.concurrency` | `4` | Maximum concurrent workers across both phases. The harness cap still applies. |
+| `deep.reviewerTimeoutMs` / `verifierTimeoutMs` | `1200000` / `600000` | Per-worker time limits. `--timeout` overrides both for one review. |
+| `deep.callBudgetMs` | `2400000` | Time budget for one scan or verification call. Per-run `--timeout` and `--retries` may raise it to fit the requested attempts. |
+| `deep.maxFindingsPerReviewer` / `maxVerifications` / `maxVerifierRuns` | `15` / `30` / `40` | Cost caps for one review. |
+| `deep.minReviewerSuccess` | `0.5` | Minimum share of reviewers that must finish successfully. |
+| `deep.reviewerRetries` / `verifierRetries` | `1` | Retries per failed worker. `--retries` overrides both for one review. |
+| `deep.retryBackoffMs` / `retryBackoffCapMs` | `500` / `8000` | Base and maximum delay between retries. Set both to `0` to retry immediately. |
+| `deep.twoStageVerify` | off | Runs advisory verification only for defect findings that the initial checks haven't settled. |
+| `deep.lanes.<id>.{enabled, chunkSize, agentOptions}` | none | Per-lane settings. You can't disable the reproducer, skeptic or simplifier lanes. |
+| `deep.maxSteeringEntries` / `maxSteeringChars` | `8` / `1500` | Maximum number of user messages and characters forwarded to workers. |
+
+For a cheaper review, lower `deep.maxReviewers`, raise `deep.shardThresholdLines`, or use a faster reviewer model. The trade-off is less depth and possibly a worse verdict. Raising concurrency can save time, provided your provider doesn't throttle the extra requests.
+
+## Web UI
+
+The Web UI color-codes finding priorities and shows each review's progress in a card. You can stop a review from the session-header job list. This also stops all workers in a deep review. Use `/end-review done` to clear a stopped review.
+
+Reloading the page won't lose the progress card for an active review. `/review status` also reports live progress, and the final report arrives as an assistant message.
