@@ -1,6 +1,6 @@
 {
   "name": "@apcamargo/dsh-review",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Adds /review and /end-review code-review commands to DeepSeek Harness",
   "icon": "./icon.png",
   "type": "module",
