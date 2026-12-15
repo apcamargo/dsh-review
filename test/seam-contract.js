@@ -4,6 +4,7 @@ import { SubagentRuntime } from "@deepseek-ai/dsh-subagent";
 import * as spawn from "@deepseek-ai/dsh-subagent-spawn-in-process";
 import { runAgent } from "../lib/fleet/agents.js";
 import { REVIEWER_SCHEMA } from "../lib/fleet/schemas.js";
+import { readHarnessActivationCapacity } from "../lib/subagent-pool.js";
 
 const parent = {
 	id: "session-seam-canary-0001",
@@ -21,6 +22,7 @@ ctx.provide("agents", { get: (id) => agents.get(id) });
 ctx.provide("tools", { get: (name) => ({ name }) });
 await ctx.plugin(SubagentRuntime, { maxDepth: 2, maxActiveSubagents: 6 });
 spawn.apply(ctx, { providerName: "spawn" });
+assert.equal(readHarnessActivationCapacity(ctx.subagents), 6, "the real runtime exposes its live maxActiveSubagents limit publicly");
 
 let received;
 let disposals = 0;

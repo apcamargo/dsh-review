@@ -322,6 +322,14 @@ async function makeHarness(options = {}) {
 	});
 	const { provider, started, children } = makeProvider({ scripts: options.scripts ?? defaultScripts(options), childTools: options.childTools });
 	const toolRegistry = makeToolRegistry();
+	const baseToolGet = toolRegistry.get.bind(toolRegistry);
+	// The harness registers the structured-output delivery tool on each child's
+	// own scope, so the worker-delivery check resolves it for a child and not
+	// for the orchestrator.
+	toolRegistry.get = (name_, scope) => {
+		if (name_ === "structured_output" && scope !== undefined && children.has(scope.id)) return { name: name_ };
+		return baseToolGet(name_, scope);
+	};
 	const commands = { registered: [], register(definition) { commands.registered.push(definition); return () => {}; } };
 	const table = options.table ?? makeTable();
 	const progressJobs = options.jobs ?? makeProgressJobs();
@@ -338,11 +346,11 @@ async function makeHarness(options = {}) {
 		ctx.provide("subagents", {
 			getProvider: (name_) => (name_ === "spawn" ? provider : undefined),
 			startActivation: (spec) => provider.startActivation(spec),
-			// The live activation-capacity reference the fleet's begin reads to
-			// cap the pool size (on the real service a volatile schemastery ref
-			// under the TS-private `config`). Supplied only when the test sets
+			// The live activation-capacity getter the fleet's begin reads to cap
+			// the pool size (the real service's current public
+			// `maxActiveSubagents` value). Supplied only when the test sets
 			// `capacity`; its absence is the unreadable-shape case (no capping).
-			...(options.capacity !== undefined ? { config: { maxActiveSubagents: { get: () => options.capacity } } } : {}),
+			...(options.capacity !== undefined ? { maxActiveSubagents: options.capacity } : {}),
 		});
 	}
 	const steers = [];
@@ -1952,6 +1960,38 @@ function isLosslessJson(value) {
 		const uncontained = await run({ stopReason: "max-tokens" });
 		assert.match(uncontained.containment, /the agents registry publishes no in-process child to contain/);
 	}
+
+	// A worker whose tool view cannot offer the structured-output delivery tool
+	// fails loud before a full review turn is spent on findings it can never
+	// return, and its activation is still disposed.
+	{
+		const disposed = { count: 0 };
+		const parent = { id: "parent-no-delivery" };
+		const child = {
+			id: "child-no-delivery",
+			ctx: { tools: { restrict() {}, guard() {} } },
+		};
+		const noDeliveryCtx = {
+			subagents: {
+				getProvider: () => ({ capabilities: { agentOptions: true, agentPreset: true, outputSchema: true, depthLimit: true }, inheritsParentContext: false }),
+				startActivation: async () => ({
+					childId: child.id,
+					name: "agent-no-delivery",
+					result: Promise.resolve({ stopReason: "completed", structured: { findings: [] }, output: "" }),
+					dispose: async () => { disposed.count += 1; },
+				}),
+			},
+			get: (name) => (name === "agents" ? { get: (id) => (id === child.id ? child : undefined) } : undefined),
+			tools: { get: (name, scope) => (scope === parent && name === "bash" ? { name } : undefined) },
+		};
+		const missing = await runAgent({
+			ctx: noDeliveryCtx,
+			settings, kind: "reviewer", label: "l", prompt: "p", persona: "x", outputSchema: {}, parent, signal: new AbortController().signal,
+		});
+		assert.equal(missing.ok, false);
+		assert.match(missing.reason, /did not register the "structured_output" delivery tool/);
+		assert.equal(disposed.count, 1, "a worker without a delivery tool is disposed");
+	}
 	console.log("runAgent abort: ok");
 }
 
@@ -1964,6 +2004,7 @@ function isLosslessJson(value) {
  * files written into the reviewed tree. */
 {
 	const { ToolRuntime } = await import("@deepseek-ai/dsh-tools");
+	const { NativeToolRegistry } = await import("@deepseek-ai/dsh-tools/pipeline");
 	const { createScope } = await import("@deepseek-ai/dsh-scope");
 	const stubDefinition = (name) => ({
 		name,
@@ -1990,6 +2031,7 @@ function isLosslessJson(value) {
 		// own composition shape.
 		const toolsFiber = ctx.plugin(ToolRuntime);
 		await new Promise((resolve) => setTimeout(resolve, 0));
+		toolsFiber.ctx.tools.setRoot(new NativeToolRegistry());
 		for (const name of ["bash", "read", "grep", "glob", "edit"]) toolsFiber.ctx.tools.register(stubDefinition(name));
 		const childAgent = { id: "child-real" };
 		const scope = createScope(toolsFiber.ctx, childAgent);
@@ -2042,26 +2084,28 @@ function isLosslessJson(value) {
 		assert.match(guards[0]({ name: "bash", arguments: { command: "python3 x.py" } }), /guard/, "the installed guard still denies");
 	}
 
-	// A child whose view restricts nothing: the restriction is skipped with a
-	// note and restrict is never called, while the guard still installs.
+	// A child whose allow list names only the own-layer delivery tool: there is
+	// no inherited reviewer tool to restrict, so restrict is never called and
+	// the guard still installs.
 	{
 		const guards = [];
+		let restrictCalled = false;
 		const child = {
 			id: "child-opaque",
 			ctx: { tools: {
-				view: () => ({ restrictableNames: new Set() }),
-				restrict() {},
+				restrict() { restrictCalled = true; },
 				guard(fn) { guards.push(fn); },
 			} },
 		};
 		const notes = installWorkerContainment({
 			ctx: { get: (name) => (name === "agents" ? { get: (id) => (id === child.id ? child : undefined) } : undefined) },
 			childId: child.id,
-			allow: ["bash"],
+			allow: ["structured_output"],
 			guardProfile: "static",
 			logger: { warn() {} },
 		});
-		assert.deepEqual(notes, ["none of the reviewer tools are restrictable on the child's tool view"]);
+		assert.equal(restrictCalled, false, "the own-layer delivery tool is not sent to tools.restrict()");
+		assert.deepEqual(notes, ["none of the reviewer tools are restrictable on the child's tool scope"]);
 		assert.match(guards[0]({ name: "edit", arguments: {} }), /not a read tool/, "the installed guard still denies non-read tools");
 	}
 
@@ -2169,10 +2213,6 @@ function isLosslessJson(value) {
 {
 	const callingAgent = { id: "orchestrator" };
 	const childTools = {
-		// The real child view: the preset scope's tools are the restrictable
-		// names, so installWorkerContainment's intersection runs exactly as in
-		// production (the allow list's delivery-tool name filters out here).
-		view: () => ({ restrictableNames: new Set(["bash", "read", "grep", "glob"]) }),
 		restrict() {},
 		guard() {},
 	};
@@ -2198,6 +2238,7 @@ function isLosslessJson(value) {
 		// (an ancestor of the calling agent's scope) carries the tools.
 		tools: {
 			get(name, scope) {
+				if (name === "structured_output") return { name };
 				return scope === callingAgent && ["bash", "read", "grep", "glob"].includes(name) ? { name } : undefined;
 			},
 		},

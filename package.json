@@ -1,6 +1,6 @@
 {
   "name": "@apcamargo/dsh-review",
-  "version": "0.2.5",
+  "version": "0.2.0",
   "description": "Adds /review and /end-review code-review commands to DeepSeek Harness",
   "icon": "./icon.png",
   "type": "module",
@@ -50,23 +50,23 @@
     "test": "node test/title.js && node test/smoke.js && node test/concurrency.js && node test/integration.js && node test/e2e.js && node test/fleet.js && node test/progress.js && node test/client-ui.js && node test/seam-contract.js"
   },
   "dependencies": {
-    "@deepseek-ai/schemastery": "~3.19.0",
+    "@deepseek-ai/schemastery": "~3.20.0",
     "zod": "^4.4.3"
   },
   "peerDependencies": {
-    "@deepseek-ai/cordis": "~4.1.0",
-    "@deepseek-ai/dsh-commands": ">=0.2.2-rc.2 <0.2.3-0",
-    "@deepseek-ai/dsh-llm": ">=0.2.2-rc.2 <0.2.3-0",
-    "@deepseek-ai/dsh-sandbox": ">=0.2.2-rc.2 <0.2.3-0",
-    "@deepseek-ai/dsh-scope": ">=0.2.2-rc.2 <0.2.3-0",
-    "@deepseek-ai/dsh-subagent": ">=0.2.2-rc.2 <0.2.3-0",
-    "@deepseek-ai/dsh-storage-domain": ">=0.2.2-rc.2 <0.2.3-0",
-    "@deepseek-ai/dsh-subprocess": ">=0.2.2-rc.2 <0.2.3-0",
-    "@deepseek-ai/dsh-tools": ">=0.2.2-rc.2 <0.2.3-0"
+    "@deepseek-ai/cordis": "~4.2.0",
+    "@deepseek-ai/dsh-commands": "^0.3.0-rc.2",
+    "@deepseek-ai/dsh-llm": "^0.3.0-rc.2",
+    "@deepseek-ai/dsh-sandbox": "^0.3.0-rc.2",
+    "@deepseek-ai/dsh-scope": "^0.3.0-rc.2",
+    "@deepseek-ai/dsh-subagent": "^0.3.0-rc.2",
+    "@deepseek-ai/dsh-storage-domain": "^0.3.0-rc.2",
+    "@deepseek-ai/dsh-subprocess": "^0.3.0-rc.2",
+    "@deepseek-ai/dsh-tools": "^0.3.0-rc.2"
   },
   "engines": {
-    "dsh": ">=0.2.2-rc.2 <0.2.3-0",
-    "node": ">=24.9.0"
+    "dsh": "^0.3.0-rc.2",
+    "node": "^24.22.3 || >=26.13.1"
   },
   "dsh": {
     "bundle": {
@@ -77,14 +77,14 @@
     }
   },
   "devDependencies": {
-    "@deepseek-ai/cordis": "~4.1.0",
-    "@deepseek-ai/dsh-commands": ">=0.2.2-rc.2 <0.2.3-0",
-    "@deepseek-ai/dsh-llm": ">=0.2.2-rc.2 <0.2.3-0",
-    "@deepseek-ai/dsh-sandbox": ">=0.2.2-rc.2 <0.2.3-0",
-    "@deepseek-ai/dsh-scope": ">=0.2.2-rc.2 <0.2.3-0",
-    "@deepseek-ai/dsh-subagent": ">=0.2.2-rc.2 <0.2.3-0",
-    "@deepseek-ai/dsh-subagent-spawn-in-process": ">=0.2.2-rc.2 <0.2.3-0",
-    "@deepseek-ai/dsh-tools": ">=0.2.2-rc.2 <0.2.3-0"
+    "@deepseek-ai/cordis": "~4.2.0",
+    "@deepseek-ai/dsh-commands": "^0.3.0-rc.2",
+    "@deepseek-ai/dsh-llm": "^0.3.0-rc.2",
+    "@deepseek-ai/dsh-sandbox": "^0.3.0-rc.2",
+    "@deepseek-ai/dsh-scope": "^0.3.0-rc.2",
+    "@deepseek-ai/dsh-subagent": "^0.3.0-rc.2",
+    "@deepseek-ai/dsh-subagent-spawn-in-process": "^0.3.0-rc.2",
+    "@deepseek-ai/dsh-tools": "^0.3.0-rc.2"
   },
   "peerDependenciesMeta": {
     "@deepseek-ai/dsh-sandbox": {

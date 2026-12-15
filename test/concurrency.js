@@ -36,7 +36,7 @@ async function makeHarness({ id = "session-regular-concurrency", capacity = 8 } 
 		},
 	});
 	const tools = {};
-	const subagents = { config: { maxActiveSubagents: { get: () => capacity } } };
+	const subagents = { maxActiveSubagents: capacity };
 	ctx.provide("tools", tools);
 	ctx.provide("subagents", subagents);
 	const agent = {

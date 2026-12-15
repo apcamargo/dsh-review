@@ -19,7 +19,7 @@ To enable the plugin manually, add this to `$DSH_HOME/profiles/web/cordis.patch.
   name: "@apcamargo/dsh-review"
 ```
 
-Restart the harness after installing. This release supports DSH 0.2.2-rc.2 and later 0.2.2 releases. DSH 0.2.1 and 0.2.3 prereleases are not supported. If your installation provides its own Node runtime, you need Node 24.9 or newer.
+Restart the harness after installing. This release supports DSH 0.3.0-rc.2 and later 0.3.x releases. DSH 0.2.x is not supported. If your installation provides its own Node runtime, use Node 24.22.3 or newer in the 24.x line, or Node 26.13.1 or newer.
 
 ## Commands
 
